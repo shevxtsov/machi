@@ -12,8 +12,30 @@
 
     <string name="action_settings">Настройки</string>
     <string name="settings_city">Город</string>
+    <string name="settings_animate">Анимация на стоянке</string>
+    <string name="settings_weather">Погода</string>
+    <string name="settings_weather_here">здесь</string>
+    <string name="settings_weather_city">в городе сцены</string>
+    <string name="settings_diagnostics">Диагностика</string>
+
+    <string name="permission_message">Нужен доступ к данным машины и геолокации</string>
+    <string name="permission_allow">Разрешить на телефоне</string>
+    <string name="permission_skip">Без данных машины</string>
+
+    <string name="diag_title">Диагностика</string>
+    <string name="diag_speed">Скорость</string>
+    <string name="diag_energy">Топливо и запас хода</string>
+    <string name="diag_mileage">Пробег</string>
+    <string name="diag_car">Машина</string>
+    <string name="diag_state">Состояние</string>
+    <string name="diag_weather">Погода</string>
 
     <string name="preview_title">Превью сцены</string>
     <string name="preview_simulate_panel">Имитация панели карточек</string>
     <string name="preview_frames">Кадров отрисовано: %1$d</string>
+
+    <string name="tab_preview">Превью</string>
+    <string name="tab_settings">Настройки</string>
+    <string name="tab_diagnostics">Диагностика</string>
+    <string name="tab_about">О приложении</string>
 </resources>

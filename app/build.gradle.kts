@@ -45,6 +45,8 @@ android {
 
     testOptions {
         unitTests.isIncludeAndroidResources = true
+        // android.util.Log & co. return defaults in plain JVM tests instead of throwing.
+        unitTests.isReturnDefaultValues = true
     }
 }
 
@@ -55,6 +57,11 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
+    implementation(libs.androidx.datastore.preferences)
+    implementation(libs.okhttp)
+    implementation(libs.play.services.location)
+    // play-services pulls androidx.fragment 1.1.0; Activity Result APIs need >= 1.3.0.
+    implementation(libs.androidx.fragment)
 
     implementation(libs.car.app)
     implementation(libs.car.app.projected)

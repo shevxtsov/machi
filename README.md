@@ -12,7 +12,7 @@
 | Этап | Состояние |
 | --- | --- |
 | M1 · Каркас Android Auto | код готов, тесты зелёные, превью на телефоне проверено; ждёт проверки в DHU |
-| M2 · Данные машины и погода | — |
+| M2 · Данные машины и погода | код готов, тесты зелёные, погода и кэш проверены на эмуляторе; ждёт проверки в DHU |
 | M3 · Сцена Осаки | — |
 | M4 · Погода меняет сцену | — |
 | M5 · Живой режим на стоянке | — |
@@ -46,8 +46,17 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 tools/dhu/run_dhu.sh 1280x720     # также 800x480, 1920x1080, wide
 ```
 
-Команды в консоли DHU (начиная с M2): `speed 13.4`, `fuel 65`, `range 420`, `lowfuel on`,
-`odometer 23517`, `day` / `night`.
+Команды в консоли DHU: `speed 13.4` (м/с), `fuel 65`, `range 420`, `lowfuel on`,
+`odometer 23517`, `day` / `night`, `restrict all` / `restrict none`.
+
+Что проверить на M2:
+
+1. Первый запуск: экран «Нужен доступ…» → «Разрешить на телефоне» (на стоянке) → выдать
+   разрешения на телефоне.
+2. Карточки меняются от `speed`, `fuel`, `range`, `odometer`; `lowfuel on` красит иконку топлива.
+3. Настройки → Диагностика: статусы полей, их возраст, Car API, движение, нагрев, погода.
+4. 30 минут работы без ошибок лимита шаблонов (их видно в логе DHU и в logcat хоста).
+5. Без сети: карточка погоды показывает кэш, а если ему больше часа — «−7° · 2 ч назад».
 
 ## Тестовая сцена
 
@@ -62,10 +71,17 @@ python3 tools/scene/make_test_scene.py cube app/src/main/assets/debug/test_cube.
 
 ```
 app/src/main/java/app/machi/
-  car/      MachiCarAppService, MachiSession, MainScreen, SettingsScreen,
-            CardsTemplateBuilder, CarSurfaceHost
-  render/   SceneRenderer (Filament), CameraRig, FrameScheduler, Colors
-  phone/    MainActivity, PreviewScreen, ScenePreview (Compose)
+  car/            MachiCarAppService, MachiSession, MainScreen, PermissionScreen,
+                  SettingsScreen, DiagnosticsScreen, CardsTemplateBuilder, CardFormatter,
+                  Cards (набор карточек, троттлинг), CarSurfaceHost
+  data/car/       CarDataRepository, CarSnapshot, MotionDetector
+  data/weather/   WeatherRepository, OpenMeteoApi, WeatherCache, WeatherSchedule, WmoCode
+  data/location/  LocationProvider, weatherLocations
+  data/diagnostics/ DiagnosticsStore, thermal status
+  settings/       SettingsRepository (DataStore)
+  render/         SceneRenderer (Filament), CameraRig, FrameScheduler, Colors
+  phone/          MainActivity, PreviewScreen, ScenePreview, SettingsScreen,
+                  DiagnosticsScreen, AboutScreen (Compose)
 tools/
   scene/    генератор тестовых .glb
   dhu/      конфиги DHU и скрипт запуска
@@ -73,4 +89,5 @@ tools/
 
 ## Атрибуция
 
-Погода (с M2): Weather data by [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0).
+Weather data by [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0) — ссылка есть на экране
+«О приложении» в телефоне.

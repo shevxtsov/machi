@@ -13,9 +13,9 @@ import androidx.core.graphics.drawable.IconCompat
 /**
  * Builds the GridTemplate shown inside MapWithContentTemplate.
  *
- * The host treats a new GridTemplate as a refresh (not a new step) only if the template title,
- * the number of items and every item title stay the same, so titles are fixed labels and
- * the values go into the item text.
+ * The host treats a new GridTemplate as a refresh (not a new step) only if the previous one
+ * was loading, or the template title, the number of items and every item title stay the same.
+ * So titles are fixed labels and the values go into the item text.
  */
 class CardsTemplateBuilder(private val carContext: CarContext) {
 
@@ -28,6 +28,12 @@ class CardsTemplateBuilder(private val carContext: CarContext) {
                 .getContentLimit(ConstraintManager.CONTENT_LIMIT_TYPE_GRID)
         }.getOrDefault(DEFAULT_GRID_LIMIT)
     }
+
+    /** Shown while the card set is being decided (first statuses, up to 3 s). */
+    fun loading(title: String): GridTemplate = GridTemplate.Builder()
+        .setHeader(Header.Builder().setTitle(title).build())
+        .setLoading(true)
+        .build()
 
     fun build(title: String, cards: List<Card>, onCardClick: (CardId) -> Unit): GridTemplate {
         val items = ItemList.Builder()
