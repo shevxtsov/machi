@@ -13,7 +13,7 @@
 | --- | --- |
 | M1 · Каркас Android Auto | код готов, тесты зелёные, превью на телефоне проверено; ждёт проверки в DHU |
 | M2 · Данные машины и погода | код готов, тесты зелёные, погода и кэш проверены на эмуляторе; ждёт проверки в DHU |
-| M3 · Сцена Осаки | — |
+| M3 · Сцена Осаки | код готов, тесты зелёные, превью и пять фаз суток проверены на эмуляторе; ждёт проверки в DHU |
 | M4 · Погода меняет сцену | — |
 | M5 · Живой режим на стоянке | — |
 | M6 · Несколько городов | — |
@@ -32,6 +32,7 @@ Kotlin 2.4.21 (встроенный в AGP), AGP 9.5.3, Gradle 9.6.0, Car App Li
 export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 ./gradlew :app:assembleDebug        # APK: app/build/outputs/apk/debug/app-debug.apk
 ./gradlew :app:testDebugUnitTest    # unit-тесты (JVM + Robolectric)
+./gradlew :app:assembleRelease      # release + lint
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
@@ -58,14 +59,61 @@ tools/dhu/run_dhu.sh 1280x720     # также 800x480, 1920x1080, wide
 4. 30 минут работы без ошибок лимита шаблонов (их видно в логе DHU и в logcat хоста).
 5. Без сети: карточка погоды показывает кэш, а если ему больше часа — «−7° · 2 ч назад».
 
-## Тестовая сцена
+Что проверить на M3:
+
+1. Сцена квартала появляется не позже чем через 3 с после открытия (в превью на телефоне —
+   «первый кадр N мс»), квартал целиком виден в области, не закрытой карточками, при всех трёх
+   разрешениях.
+2. На телефоне (debug-сборка): вкладка «Превью» → фаза «Ночь», «Рассвет», «День», «Золотой час»,
+   «Сумерки». Переопределение действует и в Android Auto: картинка в DHU должна совпасть с превью.
+3. `day` / `night` в консоли DHU: днём тёмная тема хоста даёт −1 EV и более тёмный фон.
+4. В простое кадры не рисуются (logcat `SceneRenderer: frame #…` молчит).
+
+## Сцена и города
+
+Город — папка `app/src/main/assets/cities/<id>/` с `city.json`, `scene.glb`, `preview.png`,
+`LICENSES.md`. `CityRegistry` находит папки сам; папки с `_` в начале — служебные
+(`_shared/ibl` — наборы IBL, `_template` — шаблон нового города). Код не знает город по имени.
+
+`city.json`: названия, заголовок сцены для панели карточек, координаты (для режима «погода в
+городе сцены»), камера и пять пресетов времени суток (`NIGHT`, `DAWN`, `DAY`, `GOLDEN`, `DUSK`):
+солнце (азимут, высота, цвет, сила в люксах), набор IBL и его сила, цвет фона, экспозиция,
+цветокоррекция, подсветка, bloom, тени, поправка для тёмной темы. Числа подобраны на глаз в превью.
+
+### Тестовый квартал
 
 Пока нет настоящей модели, сцены собираются скриптом из простых блоков с теми же именами
 материалов и узлов, что и в Blender-пайплайне:
 
 ```bash
-python3 tools/scene/make_test_scene.py cube app/src/main/assets/debug/test_cube.glb
+python3 tools/scene/make_test_scene.py quarter app/src/main/assets/cities/osaka/scene.glb
+python3 tools/scene/make_test_scene.py cube /tmp/test_cube.glb     # сцена M1
 ```
+
+Квартал 200 × 200 м на подставке: проспект и поперечная улица с разметкой, торговая улица с
+фонарями-тэтин и вывесками, дома с двускатными крышами, высотки, площадь со смотровой башней,
+канал с мостом, сакура, святилище с тории, столбы с проводами, торговые автоматы, велосипеды.
+45 тыс. треугольников (снег — 3,2 тыс.), 64 отрисовки, 15 материалов, 4,1 МБ; AO запечён в цвета вершин.
+Снежные узлы `SNOW_ROOF_*` / `SNOW_GROUND_*` и коробка `FX_PRECIP_VOLUME` в M3 в сцену не добавляются.
+
+### Скрипты Blender
+
+```bash
+BLENDER=/Applications/Blender.app/Contents/MacOS/Blender
+# проверка имён, снежных слоёв и бюджетов (код выхода 1 при ошибке)
+$BLENDER -b scene.blend -P tools/blender/validate_scene.py
+$BLENDER -b -P tools/blender/validate_scene.py -- --gltf app/src/main/assets/cities/osaka/scene.glb
+# снежные слои: крыши M_Roof* (нормаль вверх) + пятна на земле и дорогах
+$BLENDER -b scene.blend -P tools/blender/snow_caps.py -- --replace --save
+$BLENDER -b -P tools/blender/snow_caps.py -- --gltf in.glb --replace --export out.glb
+```
+
+Оба скрипта проверены в Blender 5.1.1 на тестовом квартале.
+
+### IBL
+
+`cities/_shared/ibl/{day_clear,day_overcast,night}_ibl.ktx` сделаны `cmgen` 1.81.0 из HDRI
+Poly Haven (CC0). Как скачать утилиты и пересобрать наборы — `tools/filament/README.md`.
 
 ## Структура
 
@@ -74,20 +122,30 @@ app/src/main/java/app/machi/
   car/            MachiCarAppService, MachiSession, MainScreen, PermissionScreen,
                   SettingsScreen, DiagnosticsScreen, CardsTemplateBuilder, CardFormatter,
                   Cards (набор карточек, троттлинг), CarSurfaceHost
+  city/           CityRegistry (assets/cities/*/city.json), CityManifest, City
   data/car/       CarDataRepository, CarSnapshot, MotionDetector
   data/weather/   WeatherRepository, OpenMeteoApi, WeatherCache, WeatherSchedule, WmoCode
   data/location/  LocationProvider, weatherLocations
   data/diagnostics/ DiagnosticsStore, thermal status
-  settings/       SettingsRepository (DataStore)
-  render/         SceneRenderer (Filament), CameraRig, FrameScheduler, Colors
+  scene/          DayPhase, TimeOfDay (фазы от восхода/заката), Lighting + LightingMixer
+                  (смешивание пресетов), lightingFlow (когда пересчитывать)
+  settings/       SettingsRepository, DebugOverrides (DataStore)
+  render/         SceneRenderer (Filament), CameraRig, FrameScheduler, IblLibrary,
+                  MaterialController, GlbMaterials, AgxInverse, Colors
   phone/          MainActivity, PreviewScreen, ScenePreview, SettingsScreen,
                   DiagnosticsScreen, AboutScreen (Compose)
+app/src/main/assets/cities/
+  _shared/ibl/    day_clear_ibl.ktx, day_overcast_ibl.ktx, night_ibl.ktx, LICENSES.md
+  _template/      шаблон папки города
+  osaka/          city.json, scene.glb, preview.png, LICENSES.md
 tools/
-  scene/    генератор тестовых .glb
-  dhu/      конфиги DHU и скрипт запуска
+  scene/          генератор тестовых .glb
+  blender/        snow_caps.py, validate_scene.py
+  filament/       README (утилиты 1.81.0 скачиваются в 1.81.0/bin, не в git)
+  dhu/            конфиги DHU и скрипт запуска
 ```
 
 ## Атрибуция
 
 Weather data by [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0) — ссылка есть на экране
-«О приложении» в телефоне.
+«О приложении» в телефоне. HDRI для освещения — Poly Haven (CC0). Сводка — в [`LICENSES.md`](./LICENSES.md).

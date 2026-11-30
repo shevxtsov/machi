@@ -41,6 +41,9 @@ android {
 
     androidResources {
         noCompress += listOf("glb", "ktx", "filamat")
+        // aapt's default pattern skips folders starting with "_" (<dir>_*), but the spec's
+        // asset layout needs cities/_shared/ibl. Same defaults otherwise.
+        ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~"
     }
 
     testOptions {

@@ -1,0 +1,61 @@
+package app.machi.render
+
+import android.util.Log
+import com.google.android.filament.Engine
+import com.google.android.filament.MaterialInstance
+import com.google.android.filament.gltfio.FilamentAsset
+
+/**
+ * Groups the asset's material instances by the name of their source glTF material
+ * (M_Foliage*, M_Ground*, M_Road*, M_Roof*, M_Emissive_*, M_Water*) and changes their
+ * parameters relative to the values stored in the file.
+ *
+ * M3 drives only the night lighting of windows, signs and lamps ([setEmissive]); wet
+ * surfaces, foliage tint and frost arrive with M4. Parameter names are the ones of gltfio's
+ * ubershader materials (checked with [com.google.android.filament.Material.hasParameter]).
+ */
+class MaterialController(engine: Engine, asset: FilamentAsset, table: GlbMaterialTable) {
+
+    private class Entry(val instance: MaterialInstance, val info: GltfMaterialInfo)
+
+    private val groups: Map<MaterialGroup, List<Entry>>
+    private var emissiveWeight = -1f
+
+    init {
+        val rm = engine.renderableManager
+        val seen = HashMap<Long, Entry>()
+        for (entity in asset.renderableEntities) {
+            val ri = rm.getInstance(entity)
+            if (ri == 0) continue
+            val names = table.nodeMaterials[asset.getName(entity)] ?: continue
+            for (p in 0 until rm.getPrimitiveCount(ri)) {
+                val info = names.getOrNull(p)?.let { table.materials[it] } ?: continue
+                val mi = rm.getMaterialInstanceAt(ri, p)
+                seen.getOrPut(mi.nativeObject) { Entry(mi, info) }
+            }
+        }
+        groups = seen.values
+            .mapNotNull { e -> MaterialGroup.of(e.info.name)?.let { it to e } }
+            .groupBy({ it.first }, { it.second })
+        Log.i(TAG, "Material groups: " + groups.entries.joinToString { (g, l) -> "$g=${l.size}" })
+    }
+
+    fun count(group: MaterialGroup): Int = groups[group]?.size ?: 0
+
+    /** Windows, signs and lamps: 0 = off (day), 1 = as authored (night). */
+    fun setEmissive(weight: Float) {
+        val w = weight.coerceIn(0f, 1f)
+        if (w == emissiveWeight) return
+        emissiveWeight = w
+        for (e in groups[MaterialGroup.EMISSIVE].orEmpty()) {
+            if (!e.instance.material.hasParameter(EMISSIVE_FACTOR)) continue
+            val c = e.info.emissive
+            e.instance.setParameter(EMISSIVE_FACTOR, c[0] * w, c[1] * w, c[2] * w)
+        }
+    }
+
+    private companion object {
+        const val TAG = "MaterialController"
+        const val EMISSIVE_FACTOR = "emissiveFactor"
+    }
+}

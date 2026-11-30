@@ -13,3 +13,4 @@ import androidx.datastore.preferences.preferencesDataStore
 val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
 val Context.weatherDataStore: DataStore<Preferences> by preferencesDataStore(name = "weather_cache")
 val Context.diagnosticsDataStore: DataStore<Preferences> by preferencesDataStore(name = "diagnostics")
+val Context.debugDataStore: DataStore<Preferences> by preferencesDataStore(name = "debug_overrides")

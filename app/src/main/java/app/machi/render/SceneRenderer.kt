@@ -4,6 +4,11 @@ import android.content.Context
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
+import app.machi.city.City
+import app.machi.city.CityRegistry
+import app.machi.scene.DayPhase
+import app.machi.scene.GradingSpec
+import app.machi.scene.Lighting
 import com.google.android.filament.Box
 import com.google.android.filament.Camera
 import com.google.android.filament.ColorGrading
@@ -21,7 +26,9 @@ import com.google.android.filament.gltfio.FilamentAsset
 import com.google.android.filament.gltfio.ResourceLoader
 import com.google.android.filament.gltfio.UbershaderProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -30,16 +37,18 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.EnumMap
 import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sin
-import kotlin.math.sqrt
 
 /** Counters for the debug UI and for checking that the GPU idles between events. */
 data class RenderStats(
     val framesDrawn: Long = 0,
     val lastFrameUptimeMs: Long = 0,
-    /** Time from [SceneRenderer.loadScene] to the first frame with the scene fully loaded. */
+    /** Time from [SceneRenderer.loadCity] to the first frame with the scene and its IBL fully loaded. */
     val firstSceneFrameMs: Long? = null,
     val loading: Boolean = false,
     val viewportWidth: Int = 0,
@@ -47,29 +56,19 @@ data class RenderStats(
 )
 
 /**
- * Light preset for one time-of-day phase. In M1 there is a single built-in day preset;
- * from M3 presets come from city.json.
- */
-data class LightPreset(
-    val sunAzimuthDeg: Double = 135.0,
-    val sunElevationDeg: Double = 50.0,
-    val sunColorHex: String = "#FFF4E5",
-    val sunLux: Float = 100_000f,
-    val backgroundHex: String = "#CFE3F2",
-    val ev100: Double = 15.0,
-    val iblIntensity: Float = 30_000f,
-)
-
-/**
  * Filament renderer for one surface (Android Auto surface or the phone preview SurfaceView).
  *
  * All methods must be called on the main thread: the car host delivers SurfaceCallback there,
  * and Choreographer frames arrive there too. File IO happens on Dispatchers.IO.
+ *
+ * Static frames only (ON_DEMAND): a frame is drawn when something changes — surface, stable
+ * area, lighting, end of loading. Post-processing follows the spec's table for static frames:
+ * MSAA ×4, depth of field ("miniature" look, focused on the block centre), bloom only at
+ * night (strength 0.15), AgX with a ColorGrading per preset, no SSAO/SSR, one shadow cascade
+ * 1024² with PCF. Night lights are emissive materials, no point lights.
  */
 class SceneRenderer(
     context: Context,
-    private val cameraSetup: CameraSetup = CameraSetup(),
-    private val preset: LightPreset = LightPreset(),
     clock: FrameClock = ChoreographerFrameClock(),
 ) {
     private val assets = context.assets
@@ -89,25 +88,38 @@ class SceneRenderer(
     private val materialProvider = UbershaderProvider(engine)
     private val assetLoader = AssetLoader(engine, materialProvider, entityManager)
     private val resourceLoader = ResourceLoader(engine, true)
-    private val colorGrading: ColorGrading = ColorGrading.Builder()
-        .toneMapper(ToneMapper.Agx())
+    private val iblLibrary = IblLibrary(engine)
+
+    /** Neutral AgX grading until the city's presets are loaded. */
+    private val defaultGrading: ColorGrading = ColorGrading.Builder().toneMapper(ToneMapper.Agx()).build(engine)
+    private val gradings = EnumMap<DayPhase, ColorGrading>(DayPhase::class.java)
+
+    /** Flat ambient term used until the KTX IBL sets are loaded. */
+    private val fallbackIbl: IndirectLight = IndirectLight.Builder()
+        .irradiance(1, floatArrayOf(0.78f, 0.82f, 0.9f))
+        .intensity(30_000f)
         .build(engine)
-    private val indirectLight: IndirectLight
-    private val skybox: Skybox
+
+    /** Flat background colour (sun disc off); its colour is pre-compensated for AgX. */
+    private val skybox: Skybox = Skybox.Builder().color(0f, 0f, 0f, 1f).build(engine)
 
     private val scope = MainScope()
     private val scheduler = FrameScheduler(clock, ::drawFrame)
+    private val bloomOptions = View.BloomOptions()
 
     private var swapChain: SwapChain? = null
     private var asset: FilamentAsset? = null
+    private var materials: MaterialController? = null
+    private var loadJob: Job? = null
     private var loading = false
     private var loadStartedAt = 0L
+    private var cameraSetup = CameraSetup()
     private var bounds: SceneBounds? = null
     private var fitPoints: List<Vec3> = emptyList()
     private var viewportWidth = 0
     private var viewportHeight = 0
     private var stableArea: PixelRect? = null
-    private var darkMode = false
+    private var lighting: Lighting? = null
     private var destroyed = false
 
     /**
@@ -127,7 +139,7 @@ class SceneRenderer(
     init {
         view.setScene(scene)
         view.setCamera(camera)
-        view.setColorGrading(colorGrading)
+        view.setColorGrading(defaultGrading)
         view.setAntiAliasing(View.AntiAliasing.NONE)
         view.setMultiSampleAntiAliasingOptions(
             View.MultiSampleAntiAliasingOptions().apply { enabled = true; sampleCount = 4 },
@@ -136,28 +148,37 @@ class SceneRenderer(
         view.setAmbientOcclusionOptions(View.AmbientOcclusionOptions().apply { enabled = false })
         view.setScreenSpaceReflectionsOptions(View.ScreenSpaceReflectionsOptions().apply { enabled = false })
         view.setDynamicResolutionOptions(View.DynamicResolutionOptions().apply { enabled = false })
+        view.setDepthOfFieldOptions(
+            View.DepthOfFieldOptions().apply {
+                enabled = true
+                cocScale = DOF_COC_SCALE
+                filter = View.DepthOfFieldOptions.Filter.MEDIAN
+                nativeResolution = false
+            },
+        )
+        bloomOptions.enabled = false
+        bloomOptions.strength = BLOOM_STRENGTH
+        view.setBloomOptions(bloomOptions)
 
         LightManager.Builder(LightManager.Type.DIRECTIONAL)
-            .color(Colors.hexToLinear(preset.sunColorHex))
-            .intensity(preset.sunLux)
-            .direction(sunDirection(preset.sunAzimuthDeg, preset.sunElevationDeg))
+            .color(1f, 0.96f, 0.9f)
+            .intensity(100_000f)
+            .direction(0f, -1f, 0f)
             .castShadows(true)
-            .shadowOptions(LightManager.ShadowOptions().apply { mapSize = 1024; shadowCascades = 1 })
+            .shadowOptions(
+                LightManager.ShadowOptions().apply {
+                    mapSize = 1024
+                    shadowCascades = 1
+                    // LiSPSM is tuned by near/far hints of 1–100 m; the camera stands ~500 m away,
+                    // so a plain orthographic map over the block works better.
+                    lispsm = false
+                },
+            )
             .build(engine, sunEntity)
         scene.addEntity(sunEntity)
-
-        // Until the KTX IBL sets arrive (M3), a flat ambient term keeps shadowed faces readable.
-        indirectLight = IndirectLight.Builder()
-            .irradiance(1, floatArrayOf(0.78f, 0.82f, 0.9f))
-            .intensity(preset.iblIntensity)
-            .build(engine)
-        scene.setIndirectLight(indirectLight)
-
-        val bg = Colors.hexToLinear(preset.backgroundHex)
-        skybox = Skybox.Builder().color(bg[0], bg[1], bg[2], 1f).build(engine)
+        scene.setIndirectLight(fallbackIbl)
         scene.setSkybox(skybox)
-
-        applyExposure()
+        applyExposure(15.0)
     }
 
     // ---- Surface lifecycle --------------------------------------------------------------
@@ -201,14 +222,6 @@ class SceneRenderer(
         visibleArea = area
     }
 
-    /** Host dark theme by day: −1 EV so the screen does not dazzle. */
-    fun setDarkMode(enabled: Boolean) {
-        if (destroyed || enabled == darkMode) return
-        darkMode = enabled
-        applyExposure()
-        requestFrame()
-    }
-
     fun pause() = scheduler.pause()
 
     fun resume() = scheduler.resume()
@@ -217,30 +230,62 @@ class SceneRenderer(
         if (!destroyed) scheduler.requestFrame()
     }
 
-    // ---- Scene loading --------------------------------------------------------------------
+    // ---- City loading ---------------------------------------------------------------------
 
-    /** Reads the .glb on IO, creates the asset on the main thread, streams textures over frames. */
-    fun loadScene(assetPath: String) {
+    /**
+     * Loads the city's .glb and the IBL sets its presets use. Files are read on IO; the asset,
+     * IBLs and one ColorGrading per preset are created on the main thread; textures stream in
+     * over the next frames. Until then the background colour is shown.
+     */
+    fun loadCity(city: City) {
         if (destroyed) return
+        loadJob?.cancel()
+        cameraSetup = city.camera
         loadStartedAt = SystemClock.uptimeMillis()
         _stats.value = _stats.value.copy(firstSceneFrameMs = null, loading = true)
-        scope.launch {
-            val bytes = try {
-                withContext(Dispatchers.IO) { assets.open(assetPath).use { it.readBytes() } }
-            } catch (e: Exception) {
-                Log.e(TAG, "Cannot read $assetPath", e)
-                return@launch
+        createGradings(city)
+        lighting?.let(::applyLighting)
+        val iblNames = city.presets.values.map { it.ibl }.toSet() - iblLibrary.names
+        loadJob = scope.launch {
+            val glb = async(Dispatchers.IO) { readAsset(city.scenePath) }
+            val ibls = withContext(Dispatchers.IO) {
+                iblNames.mapNotNull { name -> readAsset(CityRegistry.iblPath(name))?.let { name to it } }.toMap()
             }
             if (destroyed) return@launch
-            val buffer = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder())
-            buffer.put(bytes)
-            buffer.flip()
-            replaceAsset(buffer, assetPath)
+            iblLibrary.create(ibls)
+            lighting?.let(::applyLighting)
+            val bytes = glb.await() ?: return@launch
+            if (destroyed) return@launch
+            replaceAsset(bytes, city.scenePath)
         }
     }
 
-    private fun replaceAsset(buffer: ByteBuffer, name: String) {
+    private fun readAsset(path: String): ByteArray? = try {
+        assets.open(path).use { it.readBytes() }
+    } catch (e: Exception) {
+        Log.e(TAG, "Cannot read $path", e)
+        null
+    }
+
+    private fun createGradings(city: City) {
+        view.setColorGrading(defaultGrading)
+        gradings.values.forEach(engine::destroyColorGrading)
+        gradings.clear()
+        for ((phase, preset) in city.presets) gradings[phase] = buildGrading(preset.grading)
+    }
+
+    private fun buildGrading(g: GradingSpec): ColorGrading = ColorGrading.Builder()
+        .toneMapper(ToneMapper.Agx())
+        .contrast(g.contrast)
+        .saturation(g.saturation)
+        .vibrance(g.vibrance)
+        .whiteBalance(g.temperature, g.tint)
+        .build(engine)
+
+    private fun replaceAsset(bytes: ByteArray, name: String) {
         clearAsset()
+        val buffer = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder())
+        buffer.put(bytes).flip()
         val newAsset = assetLoader.createAsset(buffer)
         if (newAsset == null) {
             Log.e(TAG, "gltfio could not parse $name")
@@ -248,16 +293,29 @@ class SceneRenderer(
         }
         resourceLoader.asyncBeginLoad(newAsset)
         newAsset.releaseSourceData()
-        scene.addEntities(newAsset.entities)
+        // Snow layers (shown from M4) and the precipitation box (M5) stay out of the scene.
+        val visible = newAsset.entities.filterNot { SceneNodes.hiddenInM3(newAsset.getName(it)) }.toIntArray()
+        scene.addEntities(visible)
+        // gltfio leaves shadows off; the block casts and receives the sun's shadow.
+        val rm = engine.renderableManager
+        for (e in newAsset.renderableEntities) {
+            val ri = rm.getInstance(e)
+            if (ri == 0) continue
+            rm.setCastShadows(ri, true)
+            rm.setReceiveShadows(ri, true)
+        }
         asset = newAsset
         loading = true
-        val box = newAsset.boundingBox
-        bounds = SceneBounds(
-            Vec3(box.center[0].toDouble(), box.center[1].toDouble(), box.center[2].toDouble()),
-            Vec3(box.halfExtent[0].toDouble(), box.halfExtent[1].toDouble(), box.halfExtent[2].toDouble()),
-        )
-        fitPoints = meshBoxCorners(newAsset)
-        Log.i(TAG, "Loaded $name: ${newAsset.entities.size} entities, bounds=$bounds")
+        materials = try {
+            MaterialController(engine, newAsset, GlbMaterials.parse(bytes))
+        } catch (e: Exception) {
+            Log.e(TAG, "Cannot read materials of $name", e)
+            null
+        }
+        fitPoints = meshBoxCorners(newAsset, visible.toHashSet())
+        bounds = boundsOf(fitPoints)
+        Log.i(TAG, "Loaded $name: ${newAsset.entities.size} entities, ${visible.size} in scene, bounds=$bounds")
+        lighting?.let(::applyLighting)
         updateCamera()
         requestFrame()
     }
@@ -269,19 +327,21 @@ class SceneRenderer(
         scene.removeEntities(old.entities)
         assetLoader.destroyAsset(old)
         asset = null
+        materials = null
         loading = false
         bounds = null
         fitPoints = emptyList()
     }
 
-    /** World-space corners of each renderable's bounding box: a close silhouette for fitting. */
-    private fun meshBoxCorners(a: FilamentAsset): List<Vec3> {
+    /** World-space corners of each visible renderable's box: a close silhouette for fitting. */
+    private fun meshBoxCorners(a: FilamentAsset, visible: Set<Int>): List<Vec3> {
         val rm = engine.renderableManager
         val tm = engine.transformManager
         val box = Box()
         val m = FloatArray(16)
         val points = ArrayList<Vec3>(a.renderableEntities.size * 8)
         for (e in a.renderableEntities) {
+            if (e !in visible) continue
             val ri = rm.getInstance(e)
             if (ri == 0) continue
             rm.getAxisAlignedBoundingBox(ri, box)
@@ -301,6 +361,64 @@ class SceneRenderer(
             }
         }
         return points
+    }
+
+    private fun boundsOf(points: List<Vec3>): SceneBounds? {
+        if (points.isEmpty()) return null
+        var lo = Vec3(Double.MAX_VALUE, Double.MAX_VALUE, Double.MAX_VALUE)
+        var hi = Vec3(-Double.MAX_VALUE, -Double.MAX_VALUE, -Double.MAX_VALUE)
+        for (p in points) {
+            lo = Vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
+            hi = Vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
+        }
+        return SceneBounds((lo + hi) * 0.5, (hi - lo) * 0.5)
+    }
+
+    // ---- Lighting --------------------------------------------------------------------------
+
+    /** New time-of-day lighting. Ignored when nothing changed, so equal inputs cost no frame. */
+    fun setLighting(l: Lighting) {
+        if (destroyed || l == lighting) return
+        lighting = l
+        applyLighting(l)
+        requestFrame()
+    }
+
+    private fun applyLighting(l: Lighting) {
+        // The Skybox is tone-mapped like the scene: feed it the colour AgX turns into the preset's.
+        val bg = AgxInverse.skyboxColorFor(l.background.toArray())
+        skybox.setColor(bg[0], bg[1], bg[2], 1f)
+
+        val lm = engine.lightManager
+        val sun = lm.getInstance(sunEntity)
+        lm.setDirection(sun, sunDirection(l.sunAzimuthDeg, l.sunElevationDeg))
+        lm.setColor(sun, l.sunColor.r, l.sunColor.g, l.sunColor.b)
+        lm.setIntensity(sun, l.sunLux.toFloat())
+        lm.setShadowCaster(sun, l.shadows)
+
+        val ibl = iblLibrary[l.ibl] ?: fallbackIbl
+        ibl.intensity = l.iblIntensity.toFloat()
+        scene.setIndirectLight(ibl)
+
+        applyExposure(l.ev100)
+        view.setColorGrading(gradings[l.grading] ?: defaultGrading)
+        materials?.setEmissive(l.emissive)
+
+        val bloomOn = l.bloom > 0.01f
+        if (bloomOn != bloomOptions.enabled || bloomOn) {
+            bloomOptions.enabled = bloomOn
+            bloomOptions.strength = BLOOM_STRENGTH * l.bloom.coerceIn(0f, 1f)
+            view.setBloomOptions(bloomOptions)
+        }
+    }
+
+    /**
+     * Exposure with a fixed aperture: the aperture also drives depth of field, so the
+     * "miniature" blur stays the same at any EV; the shutter carries the exposure.
+     */
+    private fun applyExposure(ev100: Double) {
+        val shutter = (APERTURE.toDouble().pow(2) / 2.0.pow(ev100)).toFloat()
+        camera.setExposure(APERTURE, shutter, 100f)
     }
 
     // ---- Frame ---------------------------------------------------------------------------
@@ -323,13 +441,13 @@ class SceneRenderer(
 
         val now = SystemClock.uptimeMillis()
         val s = _stats.value
+        val sceneReady = asset != null && !loading && lighting?.let { iblLibrary[it.ibl] != null } == true
         Log.d(TAG, "frame #${s.framesDrawn + 1} ${viewportWidth}x$viewportHeight loading=$loading")
         _stats.value = s.copy(
             framesDrawn = s.framesDrawn + 1,
             lastFrameUptimeMs = now,
-            firstSceneFrameMs = s.firstSceneFrameMs
-                ?: if (asset != null && !loading) now - loadStartedAt else null,
-            loading = loading,
+            firstSceneFrameMs = s.firstSceneFrameMs ?: if (sceneReady) now - loadStartedAt else null,
+            loading = !sceneReady,
             viewportWidth = viewportWidth,
             viewportHeight = viewportHeight,
         )
@@ -348,14 +466,8 @@ class SceneRenderer(
         )
         // Filament's shift is expressed in viewport fractions and doubled internally into NDC.
         camera.setShift(s.shiftNdcX * FILAMENT_SHIFT_SCALE, s.shiftNdcY * FILAMENT_SHIFT_SCALE)
+        // Depth of field focuses on the block centre.
         camera.setFocusDistance(s.distance.toFloat())
-    }
-
-    private fun applyExposure() {
-        val ev = preset.ev100 + if (darkMode) 1.0 else 0.0 // higher EV100 = darker image
-        val shutter = 1f / 125f
-        val aperture = sqrt(2.0.pow(ev) * shutter).toFloat()
-        camera.setExposure(aperture, shutter, 100f)
     }
 
     private fun destroySwapChain() {
@@ -379,10 +491,14 @@ class SceneRenderer(
         materialProvider.destroyMaterials()
         materialProvider.destroy()
 
-        engine.destroyEntity(sunEntity)
+        scene.setIndirectLight(null)
+        iblLibrary.destroy()
+        engine.destroyIndirectLight(fallbackIbl)
+        scene.skybox = null
         engine.destroySkybox(skybox)
-        engine.destroyIndirectLight(indirectLight)
-        engine.destroyColorGrading(colorGrading)
+        engine.destroyEntity(sunEntity)
+        gradings.values.forEach(engine::destroyColorGrading)
+        engine.destroyColorGrading(defaultGrading)
         engine.destroyRenderer(renderer)
         engine.destroyView(view)
         engine.destroyScene(scene)
@@ -396,6 +512,15 @@ class SceneRenderer(
         private const val TAG = "SceneRenderer"
         private const val FILAMENT_SHIFT_SCALE = 0.5
         private const val SURFACE_SETTLE_FRAMES = 3
+
+        /** Fixed f-number: depth of field depends on it, exposure is set by the shutter. */
+        private const val APERTURE = 2.8f
+
+        /** Depth-of-field strength for the "miniature" look (tuned on the preview). */
+        private const val DOF_COC_SCALE = 400f
+
+        /** Bloom at night (spec: strength 0.15). */
+        const val BLOOM_STRENGTH = 0.15f
 
         /** Direction the light travels. Azimuth 0 = −Z ("north"), 90 = +X ("east"). */
         fun sunDirection(azimuthDeg: Double, elevationDeg: Double): FloatArray {

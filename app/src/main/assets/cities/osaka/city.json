@@ -1,0 +1,46 @@
+{
+  "id": "osaka",
+  "name": { "ru": "Осака", "en": "Osaka" },
+  "scene": {
+    "title": { "ru": "Осака · Синсэкай", "en": "Osaka · Shinsekai" },
+    "file": "scene.glb",
+    "lat": 34.652, "lon": 135.506
+  },
+  "camera": { "fovDeg": 22, "pitchDeg": 38, "yawDeg": 45, "distanceM": 420, "margin": 0.08 },
+  "presets": {
+    "NIGHT": {
+      "sunAzimuth": 200, "sunElevation": 35, "sunColor": "#9FB4FF", "sunIntensity": 300,
+      "ibl": "night", "iblIntensity": 1500, "background": "#141A2E", "ev": 10.0,
+      "emissive": true, "bloom": true, "shadows": false, "darkModeEv": 0.0,
+      "grading": { "contrast": 1.05, "saturation": 0.95, "temperature": -0.12, "tint": 0.0 }
+    },
+    "DAWN": {
+      "sunAzimuth": 105, "sunElevation": 14, "sunColor": "#FFC6A8", "sunIntensity": 45000,
+      "ibl": "day_clear", "iblIntensity": 5000, "background": "#E7CFD2", "ev": 13.6,
+      "emissive": false, "bloom": false, "shadows": true, "darkModeEv": 0.5,
+      "grading": { "saturation": 1.05, "temperature": 0.06, "tint": 0.04 }
+    },
+    "DAY": {
+      "sunAzimuth": 160, "sunElevation": 48, "sunColor": "#FFF4E5", "sunIntensity": 100000,
+      "ibl": "day_clear", "iblIntensity": 8000, "background": "#CFE3F2", "ev": 14.7,
+      "emissive": false, "bloom": false, "shadows": true, "darkModeEv": 1.0,
+      "grading": { "saturation": 1.05, "vibrance": 1.05 }
+    },
+    "GOLDEN": {
+      "sunAzimuth": 200, "sunElevation": 20, "sunColor": "#FFAA5C", "sunIntensity": 70000,
+      "ibl": "day_clear", "iblIntensity": 7000, "background": "#F3D9B1", "ev": 14.0,
+      "emissive": false, "bloom": false, "shadows": true, "darkModeEv": 1.0,
+      "grading": { "saturation": 1.15, "temperature": 0.12 }
+    },
+    "DUSK": {
+      "sunAzimuth": 255, "sunElevation": 8, "sunColor": "#F0A0B4", "sunIntensity": 16000,
+      "ibl": "night", "iblIntensity": 20000, "background": "#5B5079", "ev": 12.2,
+      "emissive": true, "bloom": true, "shadows": true, "darkModeEv": 0.5,
+      "grading": { "saturation": 1.05, "temperature": -0.04, "tint": 0.06 }
+    }
+  },
+  "foliage": { "winter": "#7A8B5C", "spring": "#9CCB6A", "summer": "#4F8A3A",
+               "autumnEarly": "#B8B04A", "autumnLate": "#B5432C", "sakura": "#F4B6C8", "frost": "#DDE6EE" },
+  "fog": { "haze": 0.002, "fog": 0.01 },
+  "thresholds": { "snowOnC": 0, "snowHeavyC": -5, "snowOffC": 2, "wetHoldMin": 30 }
+}

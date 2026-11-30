@@ -19,7 +19,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import app.machi.appGraph
-import app.machi.render.SceneAssets
 import app.machi.settings.WeatherSource
 
 /** Phone settings. Same DataStore as Android Auto, so changes apply in the car too. */
@@ -27,10 +26,23 @@ import app.machi.settings.WeatherSource
 fun SettingsScreen() {
     val graph = LocalContext.current.appGraph
     val settings by graph.settings.settings.collectAsState()
+    val city by graph.city.collectAsState()
 
     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Город", style = MaterialTheme.typography.titleMedium)
-        Text(SceneAssets.CITY_NAME, style = MaterialTheme.typography.bodyLarge)
+        // Cities come from assets/cities/*/city.json; switching without restart arrives in M6.
+        graph.cities.cities.forEach { c ->
+            Row(
+                Modifier.fillMaxWidth().selectable(
+                    selected = city.id == c.id,
+                    onClick = { graph.settings.setCity(c.id) },
+                ),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RadioButton(selected = city.id == c.id, onClick = null)
+                Text("${c.name} — ${c.sceneTitle}", Modifier.padding(start = 12.dp))
+            }
+        }
         HorizontalDivider()
 
         Text("Погода", style = MaterialTheme.typography.titleMedium)
@@ -46,7 +58,7 @@ fun SettingsScreen() {
                 Text(
                     when (source) {
                         WeatherSource.HERE -> "Здесь (по геолокации телефона)"
-                        WeatherSource.SCENE_CITY -> "В городе сцены (${SceneAssets.CITY_NAME})"
+                        WeatherSource.SCENE_CITY -> "В городе сцены (${city.name})"
                     },
                     Modifier.padding(start = 12.dp),
                 )

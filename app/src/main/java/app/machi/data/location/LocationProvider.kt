@@ -118,20 +118,28 @@ class LocationProvider(private val context: Context) {
 /**
  * Resolves where to ask for weather: the device position ("здесь") or the scene city.
  * Without a device position (no permission yet, no fix) it falls back to the scene city and
- * says so, so diagnostics can show it.
+ * says so, so diagnostics can show it. The scene city comes from city.json of the chosen city.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 fun weatherLocations(
     source: Flow<WeatherSource>,
     devicePositions: () -> Flow<Coordinates?>,
-    sceneCity: Coordinates,
+    sceneCity: Flow<Coordinates>,
     restart: Flow<Int> = flowOf(0),
 ): Flow<WeatherLocation> = combine(source.distinctUntilChanged(), restart) { s, _ -> s }.flatMapLatest { s ->
     when (s) {
-        WeatherSource.SCENE_CITY -> flowOf(WeatherLocation(sceneCity, LocationSource.SCENE_CITY))
-        WeatherSource.HERE -> devicePositions().map { c ->
+        WeatherSource.SCENE_CITY -> sceneCity.map { WeatherLocation(it, LocationSource.SCENE_CITY) }
+        WeatherSource.HERE -> combine(devicePositions(), sceneCity) { c, city ->
             if (c != null) WeatherLocation(c, LocationSource.DEVICE)
-            else WeatherLocation(sceneCity, LocationSource.SCENE_CITY_FALLBACK)
+            else WeatherLocation(city, LocationSource.SCENE_CITY_FALLBACK)
         }
     }
 }.distinctUntilChanged()
+
+/** Same, for a fixed scene city. */
+fun weatherLocations(
+    source: Flow<WeatherSource>,
+    devicePositions: () -> Flow<Coordinates?>,
+    sceneCity: Coordinates,
+    restart: Flow<Int> = flowOf(0),
+): Flow<WeatherLocation> = weatherLocations(source, devicePositions, flowOf(sceneCity), restart)

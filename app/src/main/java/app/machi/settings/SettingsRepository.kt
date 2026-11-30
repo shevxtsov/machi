@@ -16,15 +16,12 @@ import kotlinx.coroutines.launch
 enum class WeatherSource { HERE, SCENE_CITY }
 
 data class Settings(
-    val cityId: String = DEFAULT_CITY,
+    /** Chosen city folder; null = the first city found by CityRegistry. */
+    val cityId: String? = null,
     /** Live mode while parked (milestone M5). */
     val animateWhenParked: Boolean = true,
     val weatherSource: WeatherSource = WeatherSource.HERE,
-) {
-    companion object {
-        const val DEFAULT_CITY = "osaka"
-    }
-}
+)
 
 /** User settings in DataStore, shared by Android Auto and the phone app. */
 class SettingsRepository(
@@ -35,7 +32,7 @@ class SettingsRepository(
     val settings: StateFlow<Settings> = store.data
         .map { p ->
             Settings(
-                cityId = p[KEY_CITY] ?: Settings.DEFAULT_CITY,
+                cityId = p[KEY_CITY],
                 animateWhenParked = p[KEY_ANIMATE] ?: true,
                 weatherSource = p[KEY_WEATHER_SOURCE]
                     ?.let { runCatching { WeatherSource.valueOf(it) }.getOrNull() }
