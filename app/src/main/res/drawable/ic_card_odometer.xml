@@ -1,0 +1,6 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <!-- Road: two edges and a dashed centre line. -->
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M9.2,3L10.8,3L9.6,21L6,21ZM13.2,3L14.8,3L18,21L14.4,21ZM11.4,4h1.2v3h-1.2zM11.3,9.5h1.4v3.5h-1.4zM11.2,15.5h1.6v4h-1.6z" />
+</vector>

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Machi</string>
+
+    <!-- Card titles are constant labels: GridTemplate refresh rules require them to stay the same. -->
+    <string name="card_speed">Скорость</string>
+    <string name="card_fuel">Топливо</string>
+    <string name="card_range">Запас хода</string>
+    <string name="card_odometer">Пробег</string>
+    <string name="card_weather">Погода</string>
+    <string name="card_no_value">—</string>
+
+    <string name="action_settings">Настройки</string>
+    <string name="settings_city">Город</string>
+
+    <string name="preview_title">Превью сцены</string>
+    <string name="preview_simulate_panel">Имитация панели карточек</string>
+    <string name="preview_frames">Кадров отрисовано: %1$d</string>
+</resources>

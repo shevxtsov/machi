@@ -1,0 +1,27 @@
+# Gradle / Android
+.gradle/
+build/
+/app/build/
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# IDE
+.idea/
+*.iml
+.kotlin/
+.vscode/
+
+# OS
+.DS_Store
+
+# Blender autosaves
+*.blend1
+
+# Filament tool binaries are downloaded locally, not committed
+tools/filament/*/bin/
