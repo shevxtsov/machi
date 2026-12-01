@@ -331,6 +331,9 @@ class SnowLayers(private val engine: Engine, private val scene: Scene) {
 
     val shown: SnowLevel get() = level
 
+    /** Snow material instances made for the current asset (diagnostics: they must not pile up). */
+    val instanceCount: Int get() = roof.instances.size + ground.instances.size
+
     /** New asset: its layers, with the snow material put in place when there is one. */
     fun set(
         roofEntities: IntArray,

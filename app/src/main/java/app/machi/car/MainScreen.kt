@@ -30,10 +30,17 @@ import kotlinx.coroutines.launch
  * Card rules: the set is fixed once per session (after the first statuses or 3 s, whichever
  * comes first); titles never change; invalidate() at most once a second and only when a shown
  * line changed.
+ *
+ * The panel title is the scene name of the chosen city ([sceneTitle]). A new city (M6) is the same
+ * screen with the same template type, the same cards and card titles; only the panel title changes,
+ * through the same throttled invalidate(). Chosen in Android Auto, the city changes while the
+ * settings screen is on top, so the new title is just there when the user goes back (a back
+ * operation: the host allows a changed template then); chosen on the phone while this screen is
+ * shown, the title changes in place — see OPEN_QUESTIONS (M6) on how the host may count that.
  */
 class MainScreen(
     carContext: CarContext,
-    private val sceneTitle: String,
+    private val sceneTitle: StateFlow<String>,
     private val carData: CarDataSource,
     private val weather: StateFlow<WeatherState?>,
     private val onRefreshWeather: () -> Unit,
@@ -41,8 +48,11 @@ class MainScreen(
     private val wallClock: () -> Long = System::currentTimeMillis,
 ) : Screen(carContext) {
 
+    /** What the panel shows: its title, and the cards once the set is fixed (null = loading). */
+    data class Panel(val title: String, val cards: List<Card>?)
+
     private val cardsBuilder = CardsTemplateBuilder(carContext)
-    private val refresher = ScreenRefresher<List<Card>>(this)
+    private val refresher = ScreenRefresher<Panel>(this).also { it.seed(Panel(sceneTitle.value, null)) }
     private val titles = CardId.entries.associateWith { carContext.getString(it.titleRes) }
     private var cardSet: List<CardId>? = null
     private var collectJob: Job? = null
@@ -69,7 +79,7 @@ class MainScreen(
     }
 
     /** Cards actually shown (null while the set is not fixed yet). Exposed for tests. */
-    val shownCards: List<Card>? get() = refresher.shown
+    val shownCards: List<Card>? get() = refresher.shown?.cards
 
     private suspend fun collectCards() = coroutineScope {
         if (cardSet == null) {
@@ -85,7 +95,7 @@ class MainScreen(
                 delay(60_000L)
             }
         }
-        combine(carData.snapshot, weather, minutes) { s, w, _ -> s to w }.collect { (s, w) ->
+        combine(carData.snapshot, weather, minutes, sceneTitle) { s, _, _, _ -> s }.collect { s ->
             if (cardSet == null && s.allGroupsReported) settle()
             publish()
         }
@@ -98,18 +108,21 @@ class MainScreen(
     }
 
     private fun publish() {
-        val ids = cardSet ?: return
-        refresher.submit(
-            CardSetPolicy.texts(ids, titles::getValue, carData.snapshot.value, weather.value, wallClock()),
-        )
+        val cards = cardSet?.let { ids ->
+            CardSetPolicy.texts(ids, titles::getValue, carData.snapshot.value, weather.value, wallClock())
+        }
+        refresher.submit(Panel(sceneTitle.value, cards))
     }
 
     override fun onGetTemplate(): Template {
-        val cards = refresher.shown
+        // The title is always the current city's: coming back from the settings after a city
+        // change, the very first template already has it (the throttled refresh then repeats it).
+        val title = sceneTitle.value
+        val cards = refresher.shown?.cards
         val grid = if (cards == null) {
-            cardsBuilder.loading(sceneTitle)
+            cardsBuilder.loading(title)
         } else {
-            cardsBuilder.build(sceneTitle, cards) { id -> if (id == CardId.WEATHER) onRefreshWeather() }
+            cardsBuilder.build(title, cards) { id -> if (id == CardId.WEATHER) onRefreshWeather() }
         }
         return MapWithContentTemplate.Builder()
             .setContentTemplate(grid)

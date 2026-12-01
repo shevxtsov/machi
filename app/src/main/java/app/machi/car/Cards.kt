@@ -76,6 +76,11 @@ class RefreshThrottle<T>(private val minIntervalMs: Long = 1_000L) {
     private var hasPending = false
     private var lastFlushAtMs: Long? = null
 
+    /** The content the screen starts with: no refresh is owed for it, and the next change is not delayed. */
+    fun seed(content: T) {
+        if (shown == null) shown = content
+    }
+
     /** Returns how many ms to wait before [flush], or null when nothing needs refreshing. */
     fun submit(content: T, nowMs: Long): Long? {
         if (content == shown) {

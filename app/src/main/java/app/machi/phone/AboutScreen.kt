@@ -9,8 +9,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -30,9 +28,12 @@ import app.machi.city.CityRegistry
 @Composable
 fun AboutScreen() {
     val context = LocalContext.current
-    val city by context.appGraph.city.collectAsState()
+    val cities = context.appGraph.cities.cities
     val source = remember { AndroidAssetSource(context.assets) }
-    val cityLicenses = remember(city) { city.licensesPath?.let(source::readText)?.let(::plainMarkdown) }
+    // Every city in the app, not only the chosen one: all of them are shipped.
+    val cityLicenses = remember(cities) {
+        cities.map { c -> Triple(c.name, c.attribution, c.licensesPath?.let(source::readText)?.let(::plainMarkdown)) }
+    }
     val iblLicenses = remember { source.readText(CityRegistry.SHARED_LICENSES)?.let(::plainMarkdown) }
     val linkStyle = TextLinkStyles(SpanStyle(color = MaterialTheme.colorScheme.primary, textDecoration = TextDecoration.Underline))
 
@@ -52,8 +53,11 @@ fun AboutScreen() {
                 withLink(LinkAnnotation.Url("https://creativecommons.org/licenses/by/4.0/", linkStyle)) { append("CC BY 4.0") }
             },
         )
-        city.attribution?.let { Text(it) }
-        cityLicenses?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        for ((name, attribution, licenses) in cityLicenses) {
+            if (cityLicenses.size > 1) Text(name, style = MaterialTheme.typography.titleSmall)
+            attribution?.let { Text(it) }
+            licenses?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        }
         iblLicenses?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         Text("Рендер: Filament (Apache 2.0).")
     }

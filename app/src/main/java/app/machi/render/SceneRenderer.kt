@@ -70,7 +70,32 @@ data class RenderStats(
     /** CPU time per frame over the last second while animated: average and worst, ms. */
     val cpuAvgMs: Float = 0f,
     val cpuMaxMs: Float = 0f,
+    /** The city on screen (its id) and Filament's object counts after it went on screen. */
+    val cityId: String? = null,
+    val engine: EngineCounts? = null,
 )
+
+/**
+ * What the engine holds, counted by Filament itself. Taken when a city goes on screen: switching
+ * cities back and forth must give the same numbers for the same city, or something leaks.
+ */
+data class EngineCounts(
+    val entities: Int,
+    val renderables: Int,
+    val vertexBuffers: Int,
+    val indexBuffers: Int,
+    val bufferObjects: Int,
+    val textures: Int,
+    val materials: Int,
+    val indirectLights: Int,
+    val colorGradings: Int,
+    /** Machi's own material instances (foliage and snow) on the shown scene. */
+    val ownInstances: Int,
+) {
+    override fun toString() =
+        "entities $entities (renderables $renderables), VB $vertexBuffers, IB $indexBuffers, BO $bufferObjects, " +
+            "textures $textures, materials $materials, IBL $indirectLights, gradings $colorGradings, own MI $ownInstances"
+}
 
 /**
  * Filament renderer for one surface (Android Auto surface or the phone preview SurfaceView).
@@ -99,11 +124,15 @@ data class RenderStats(
  * layers (SNOW_ROOF_*, SNOW_GROUND_*); geometry is never replaced. Night lights are emissive
  * materials, no point lights. Materials, ColorGradings and IBLs are created when a city loads;
  * a steady animated frame only sets a few parameters.
+ *
+ * The city can change at any time ([loadCity], M6): the new one loads behind the one on screen
+ * and replaces it in a single frame, in either mode; see [CitySwitch]. [followCity] keeps a
+ * renderer on the city chosen in the settings.
  */
 class SceneRenderer(
     context: Context,
     clock: FrameClock = ChoreographerFrameClock(),
-) {
+) : CityScene<City, SceneFrame> {
     private val assets = context.assets
 
     init {
@@ -163,13 +192,25 @@ class SceneRenderer(
     private var foliage: FoliageMaterials? = null
     private var precipitation: PrecipitationLayer? = null
     private var loadJob: Job? = null
-    private var loading = false
     private var loadStartedAt = 0L
-    private var cameraSetup = CameraSetup()
 
-    /** Debug camera from the phone preview (debug builds only); null = the city's camera. */
-    private var cameraOverride: CameraSetup? = null
+    /** The city on screen and the one loading behind it (M6); see [CitySwitch]. */
+    private val cities = CitySwitch<City, SceneFrame>()
+
+    /** A city's scene created and streaming its textures; it goes on screen when complete. */
+    private class PendingScene(val city: City, val asset: FilamentAsset, val table: GlbMaterialTable?)
+
+    private var pending: PendingScene? = null
+
+    /** The shown city's camera from city.json; the debug camera ([CitySwitch.override]) wins over it. */
+    private var cameraSetup = CameraSetup()
     private var bounds: SceneBounds? = null
+
+    /**
+     * A frame was asked for ([requestFrame]). While a new city loads behind the shown one, vsyncs
+     * only drive the loader; a frame is drawn only when one is owed (or while animated).
+     */
+    private var frameOwed = false
     private var viewportWidth = 0
     private var viewportHeight = 0
     private var stableArea: PixelRect? = null
@@ -310,18 +351,20 @@ class SceneRenderer(
     }
 
     /**
-     * Debug camera (the phone preview's gestures, debug builds only): replaces the city's camera
-     * until set back to null. Each change is one frame; nothing is drawn while it stays put.
+     * Debug camera (the phone preview's gestures, debug builds only) of the city last passed to
+     * [loadCity]: replaces its city.json camera until set back to null. Each change is one frame;
+     * nothing is drawn while it stays put. [loadCity] forgets it: a pose never moves to another city.
      */
-    fun setCameraOverride(setup: CameraSetup?) {
-        if (destroyed || setup == cameraOverride) return
-        cameraOverride = setup
+    override fun setCameraOverride(setup: CameraSetup?) {
+        if (destroyed) return
+        val before = camera
+        if (!cities.cameraOverride(setup) || camera == before) return
         updateCamera()
         requestFrame()
     }
 
     /** The camera in use: the debug one, or the city's. */
-    val camera: CameraSetup get() = cameraOverride ?: cameraSetup
+    val camera: CameraSetup get() = cities.override ?: cameraSetup
 
     fun setVisibleArea(area: PixelRect?) {
         visibleArea = area
@@ -332,7 +375,9 @@ class SceneRenderer(
     fun resume() = scheduler.resume()
 
     fun requestFrame() {
-        if (!destroyed) scheduler.requestFrame()
+        if (destroyed) return
+        frameOwed = true
+        scheduler.requestFrame()
     }
 
     // ---- Live mode ------------------------------------------------------------------------
@@ -361,6 +406,8 @@ class SceneRenderer(
         } else {
             if (wasAnimated) Log.i(TAG, "live: ON_DEMAND (${decision.reason})")
             snapToStatic()
+            // The one static frame after the animation is owed even while a city loads behind.
+            if (wasAnimated) frameOwed = true
             scheduler.setOnDemand()
         }
         publishMode()
@@ -406,24 +453,46 @@ class SceneRenderer(
     // ---- City loading ---------------------------------------------------------------------
 
     /**
-     * Loads the city's .glb and the IBL sets its presets use. Files are read on IO; the asset,
-     * IBLs, own materials and one ColorGrading per preset are created on the main thread;
-     * textures stream in over the next frames. Until then the background colour is shown.
+     * Shows [city]: at start-up, and again whenever the chosen city changes (M6, no restart).
+     * Asking for the city already shown or loading does nothing, so it can be called on every
+     * emission of the chosen city.
+     *
+     * Files are read on IO; the asset, IBLs, own materials and one ColorGrading per preset are
+     * created on the main thread, and the textures stream in on the following vsyncs. The scene on
+     * screen — the background colour at start-up, the previous city later — stays until the new
+     * scene is complete, then the scene, light, camera, gradings and the frame computed for the
+     * new city all change in one frame. Its frames and debug camera that arrive meanwhile wait
+     * ([CitySwitch]). The old city's asset, its foliage and snow material instances, gradings and
+     * the IBL sets nobody uses any more are destroyed at that moment.
      */
-    fun loadCity(city: City) {
+    override fun loadCity(city: City) {
         if (destroyed) return
-        loadJob?.cancel()
-        cameraSetup = city.camera
+        when (cities.request(city, sceneOnScreen = asset != null)) {
+            CitySwitch.Request.SAME -> return
+            CitySwitch.Request.BACK -> {
+                // Back to the city on screen: drop the half-loaded one, nothing changes on screen.
+                cancelLoad()
+                Log.i(TAG, "City ${city.id}: back before the other one loaded")
+                _stats.value = _stats.value.copy(loading = false)
+                return
+            }
+            CitySwitch.Request.LOAD_NOW -> {
+                cancelLoad()
+                enterCity(city, frame = null)
+            }
+            CitySwitch.Request.LOAD_BEHIND -> cancelLoad()
+        }
+        Log.i(TAG, "City ${city.id}: loading ${city.scenePath}")
         loadStartedAt = SystemClock.uptimeMillis()
         _stats.value = _stats.value.copy(firstSceneFrameMs = null, loading = true)
-        createGradings(city)
-        lighting?.let { showLighting(it) }
         // Every set the lighting may pick, day_overcast included (clouds swap it in), is created
-        // here once: switching later never allocates.
+        // while the city loads: switching presets later never allocates.
         val iblNames = LightingMixer.iblSets(city.presets) - iblLibrary.names
         val needMaterials = !customMaterials.loaded
         loadJob = scope.launch {
-            val glb = async(Dispatchers.IO) { readAsset(city.scenePath) }
+            val glb = async(Dispatchers.IO) {
+                readAsset(city.scenePath)?.let { bytes -> bytes to readMaterialTable(bytes, city.scenePath) }
+            }
             val ibls = withContext(Dispatchers.IO) {
                 iblNames.mapNotNull { name -> readAsset(CityRegistry.iblPath(name))?.let { name to it } }.toMap()
             }
@@ -433,12 +502,98 @@ class SceneRenderer(
             if (destroyed) return@launch
             iblLibrary.create(ibls)
             createCustomMaterials(materialFiles)
-            lighting?.let { showLighting(it) }
-            val bytes = glb.await() ?: return@launch
+            // At start-up the city is already "on screen" (background only): its IBL is in now.
+            if (!cities.switching) lighting?.let { showLighting(it) }
+            val loaded = glb.await()
             if (destroyed) return@launch
-            replaceAsset(bytes, city.scenePath)
+            val newAsset = loaded?.let { (bytes, _) -> createAsset(bytes, city.scenePath) }
+            if (newAsset == null) {
+                // No scene to show: the city still takes over, with its background only.
+                putOnScreen(city, null, null)
+                requestFrame()
+                return@launch
+            }
+            pending = PendingScene(city, newAsset, loaded.second)
+            // Vsyncs drive the loader; no frame is drawn for it until the scene is complete.
+            scheduler.requestFrame()
         }
     }
+
+    /** Drops a city that is still loading (its asset was never in the scene). */
+    private fun cancelLoad() {
+        loadJob?.cancel()
+        loadJob = null
+        val p = pending ?: return
+        pending = null
+        resourceLoader.asyncCancelLoad()
+        assetLoader.destroyAsset(p.asset)
+    }
+
+    /** Advances the loading scene and puts it on screen once complete. True while it still loads. */
+    private fun pumpLoad(): Boolean {
+        val p = pending ?: return false
+        resourceLoader.asyncUpdateLoad()
+        if (resourceLoader.asyncGetLoadProgress() < 1f) return true
+        pending = null
+        putOnScreen(p.city, p.asset, p.table)
+        // Drawn in this very vsync (we are inside drawFrame): one frame for the switch, not two.
+        frameOwed = true
+        return false
+    }
+
+    private val loadingCity: Boolean get() = pending != null || loadJob?.isActive == true
+
+    /**
+     * The loaded city goes on screen in one go: the old scene out (and destroyed), the new one in
+     * with the frame and debug camera held for it, its gradings and camera. The caller owes the frame.
+     */
+    private fun putOnScreen(city: City, newAsset: FilamentAsset?, table: GlbMaterialTable?) {
+        clearAsset()
+        if (cities.switching) {
+            val held = cities.swap()
+            enterCity(city, held)
+        }
+        if (newAsset != null) installAsset(newAsset, table, city.scenePath)
+        retainIbls(city)
+        val counts = engineCounts()
+        Log.i(TAG, "City ${city.id} on screen after ${SystemClock.uptimeMillis() - loadStartedAt} ms: $counts")
+        _stats.value = _stats.value.copy(cityId = city.id, engine = counts)
+    }
+
+    /** The city's own look at once: ColorGradings of its presets, its camera, the frame made for it. */
+    private fun enterCity(city: City, frame: SceneFrame?) {
+        cameraSetup = city.camera
+        createGradings(city)
+        // A switch is not a weather change: no 3 s transition from the old city's light.
+        transitionFrom = null
+        materialsMs = TRANSITION_MS
+        if (frame != null) {
+            lighting = frame.lighting
+            sceneState = frame.state
+        }
+        lighting?.let { showLighting(it) }
+        updateCamera()
+    }
+
+    /** IBL sets are shared by all cities; the ones the shown city never uses are destroyed. */
+    private fun retainIbls(city: City) {
+        val keep = LightingMixer.iblSets(city.presets)
+        if (shownLighting?.ibl !in keep) scene.setIndirectLight(fallbackIbl)
+        iblLibrary.retain(keep)
+    }
+
+    private fun engineCounts() = EngineCounts(
+        entities = scene.entityCount,
+        renderables = scene.renderableCount,
+        vertexBuffers = engine.vertexBufferCount,
+        indexBuffers = engine.indexBufferCount,
+        bufferObjects = engine.bufferObjectCount,
+        textures = engine.textureCount,
+        materials = engine.materialCount,
+        indirectLights = engine.indirectLightCount,
+        colorGradings = engine.colorGradingCount,
+        ownInstances = (foliage?.count ?: 0) + snow.instanceCount,
+    )
 
     private fun createCustomMaterials(files: Map<String, ByteArray>) {
         if (files.isEmpty()) return
@@ -475,17 +630,34 @@ class SceneRenderer(
         .whiteBalance(g.temperature, g.tint)
         .build(engine)
 
-    private fun replaceAsset(bytes: ByteArray, name: String) {
-        clearAsset()
+    /** Original material values from the .glb (pure Kotlin, read on IO with the file). */
+    private fun readMaterialTable(bytes: ByteArray, name: String): GlbMaterialTable? = try {
+        GlbMaterials.parse(bytes)
+    } catch (e: Exception) {
+        Log.e(TAG, "Cannot read materials of $name", e)
+        null
+    }
+
+    /** The asset with its buffers, textures starting to stream in; not in the scene yet. */
+    private fun createAsset(bytes: ByteArray, name: String): FilamentAsset? {
         val buffer = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder())
         buffer.put(bytes).flip()
         val newAsset = assetLoader.createAsset(buffer)
         if (newAsset == null) {
             Log.e(TAG, "gltfio could not parse $name")
-            return
+            return null
         }
-        resourceLoader.asyncBeginLoad(newAsset)
+        if (!resourceLoader.asyncBeginLoad(newAsset)) {
+            Log.e(TAG, "gltfio could not load the resources of $name")
+            assetLoader.destroyAsset(newAsset)
+            return null
+        }
         newAsset.releaseSourceData()
+        return newAsset
+    }
+
+    /** A complete asset goes into the scene with its own materials, snow layers and bounds. */
+    private fun installAsset(newAsset: FilamentAsset, table: GlbMaterialTable?, name: String) {
         // Snow layers go in and out with the weather; FX boxes (the precipitation volume) are never drawn.
         val names = newAsset.entities.associateWith { newAsset.getName(it) }
         val visible = newAsset.entities.filter { e -> names[e].let { !SceneNodes.isSnow(it) && !SceneNodes.isFx(it) } }
@@ -500,13 +672,6 @@ class SceneRenderer(
             rm.setReceiveShadows(ri, true)
         }
         asset = newAsset
-        loading = true
-        val table = try {
-            GlbMaterials.parse(bytes)
-        } catch (e: Exception) {
-            Log.e(TAG, "Cannot read materials of $name", e)
-            null
-        }
         // Own foliage material first, so the controller tints (and sways) those instances.
         foliage = if (table != null) customMaterials.foliage?.let { FoliageMaterials(engine, it) }?.also { it.install(newAsset, table) } else null
         snow.set(
@@ -527,8 +692,9 @@ class SceneRenderer(
         )
         lighting?.let { showLighting(it) }
         sceneState?.let { applyStateNow(it) }
+        // A new scene shows its snow as it is (no settling in patches, even while animated).
+        snow.snap()
         updateCamera()
-        requestFrame()
     }
 
     /** FX_PRECIP_VOLUME's world transform, or the block's box up to 40 m when the scene has none. */
@@ -554,10 +720,16 @@ class SceneRenderer(
         layer.setVolume(m)
     }
 
+    /**
+     * The shown asset out of the scene and destroyed with everything made for it: gltfio's
+     * entities, buffers, textures and material instances (destroyAsset), then Machi's foliage and
+     * snow instances that replaced some of them. Its load has always finished: an asset goes into
+     * the scene only when complete.
+     */
     private fun clearAsset() {
         val old = asset ?: return
-        resourceLoader.asyncCancelLoad()
         resourceLoader.evictResourceData()
+        // Snow nodes are the asset's entities too: all of them leave the scene here.
         scene.removeEntities(old.entities)
         assetLoader.destroyAsset(old)
         foliage?.clear()
@@ -565,7 +737,6 @@ class SceneRenderer(
         snow.clear()
         asset = null
         materials = null
-        loading = false
         bounds = null
     }
 
@@ -615,10 +786,12 @@ class SceneRenderer(
     /**
      * New scene state and lighting. Ignored when nothing changed, so equal inputs cost no frame.
      * In static mode the change applies at once and exactly one frame is drawn; while animated
-     * it moves there over 3 s from whatever is on screen now.
+     * it moves there over 3 s from whatever is on screen now. A frame is always for the city last
+     * passed to [loadCity]; while that city loads behind another one, it waits and goes on screen
+     * with its scene.
      */
-    fun setFrame(frame: SceneFrame) {
-        if (destroyed) return
+    override fun setFrame(frame: SceneFrame) {
+        if (destroyed || !cities.frame(frame)) return
         val lightingChanged = frame.lighting != lighting
         val stateChanged = frame.state != sceneState
         if (!lightingChanged && !stateChanged) return
@@ -799,11 +972,14 @@ class SceneRenderer(
         if (viewportWidth == 0 || viewportHeight == 0) return true
 
         val started = System.nanoTime()
-        if (loading) {
-            resourceLoader.asyncUpdateLoad()
-            if (resourceLoader.asyncGetLoadProgress() >= 1f) loading = false
-        }
+        // A loading city: textures stream in on vsyncs; when complete it goes on screen (and owes a frame).
+        val stillLoading = pumpLoad()
         val animated = live.animated
+        if (stillLoading && !animated && !frameOwed && settleFrames == 0) {
+            // Only the loader runs: the screen keeps its last frame (the previous city, or the background).
+            engine.flush()
+            return false
+        }
         if (animated) animate(frameTimeNanos)
         if (!renderer.beginFrame(sc, frameTimeNanos)) {
             if (animated) windowSkipped++ else Log.d(TAG, "beginFrame skipped, retry on next vsync")
@@ -811,6 +987,7 @@ class SceneRenderer(
         }
         renderer.render(view)
         renderer.endFrame()
+        frameOwed = false
         val cpuNanos = System.nanoTime() - started
 
         if (animated) {
@@ -819,20 +996,25 @@ class SceneRenderer(
             publishStaticFrame(cpuNanos)
         }
         if (settleFrames > 0) settleFrames--
-        // The animation loop keeps drawing anyway; only a static frame asks for a retry.
-        return animated || (!loading && settleFrames == 0)
+        // The animation loop keeps drawing anyway; a static frame asks for a retry while settling
+        // a new surface or while a city loads (the loader needs the vsyncs).
+        return animated || (!stillLoading && settleFrames == 0)
     }
 
     private fun publishStaticFrame(cpuNanos: Long) {
         framesDrawn++
         val now = SystemClock.uptimeMillis()
         val s = _stats.value
+        val loading = loadingCity
         val sceneReady = asset != null && !loading && shownLighting?.let { iblLibrary[it.ibl] != null } == true
         Log.d(TAG, "frame #$framesDrawn ${viewportWidth}x$viewportHeight loading=$loading")
+        val first = s.firstSceneFrameMs ?: if (sceneReady) (now - loadStartedAt).also {
+            Log.i(TAG, "First frame of ${cities.shown?.id}: $it ms after loadCity")
+        } else null
         _stats.value = s.copy(
             framesDrawn = framesDrawn,
             lastFrameUptimeMs = now,
-            firstSceneFrameMs = s.firstSceneFrameMs ?: if (sceneReady) now - loadStartedAt else null,
+            firstSceneFrameMs = first,
             loading = !sceneReady,
             viewportWidth = viewportWidth,
             viewportHeight = viewportHeight,
@@ -864,7 +1046,7 @@ class SceneRenderer(
         val worst = windowCpuMaxNanos / 1e6f
         val now = SystemClock.uptimeMillis()
         val s = _stats.value
-        val sceneReady = asset != null && !loading
+        val sceneReady = asset != null && !loadingCity
         _stats.value = s.copy(
             framesDrawn = framesDrawn,
             lastFrameUptimeMs = now,
@@ -941,6 +1123,7 @@ class SceneRenderer(
         scheduler.stop()
         scope.cancel()
         destroySwapChain()
+        cancelLoad()
         clearAsset()
         precipitation?.destroy(scene)
         precipitation = null

@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
@@ -28,18 +29,19 @@ class SettingsRepository(
     private val store: DataStore<Preferences>,
     private val scope: CoroutineScope,
 ) {
+    /** The stored values only: the first one arrives once DataStore has been read (no defaults before). */
+    val stored: Flow<Settings> = store.data.map { p ->
+        Settings(
+            cityId = p[KEY_CITY],
+            animateWhenParked = p[KEY_ANIMATE] ?: true,
+            weatherSource = p[KEY_WEATHER_SOURCE]
+                ?.let { runCatching { WeatherSource.valueOf(it) }.getOrNull() }
+                ?: WeatherSource.HERE,
+        )
+    }
+
     /** Starts with defaults and switches to the stored values as soon as they are read. */
-    val settings: StateFlow<Settings> = store.data
-        .map { p ->
-            Settings(
-                cityId = p[KEY_CITY],
-                animateWhenParked = p[KEY_ANIMATE] ?: true,
-                weatherSource = p[KEY_WEATHER_SOURCE]
-                    ?.let { runCatching { WeatherSource.valueOf(it) }.getOrNull() }
-                    ?: WeatherSource.HERE,
-            )
-        }
-        .stateIn(scope, SharingStarted.Eagerly, Settings())
+    val settings: StateFlow<Settings> = stored.stateIn(scope, SharingStarted.Eagerly, Settings())
 
     fun setAnimateWhenParked(enabled: Boolean) = write { it[KEY_ANIMATE] = enabled }
 

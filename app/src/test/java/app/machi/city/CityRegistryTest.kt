@@ -25,7 +25,14 @@ class CityRegistryTest {
         override fun readText(path: String) = files[path]
     }
 
+    /** What a debug build packs: src/main/assets merged with src/debug/assets (debug wins). */
+    private class MergedAssets(private val roots: List<File>) : AssetSource {
+        override fun list(dir: String) = roots.flatMap { File(it, dir).list()?.toList() ?: emptyList() }.distinct()
+        override fun readText(path: String) = roots.firstNotNullOfOrNull { File(it, path).takeIf { f -> f.isFile }?.readText() }
+    }
+
     private val assets = File("src/main/assets")
+    private val debugAssets = File("src/debug/assets")
     private val registry = CityRegistry(FileAssets(assets), language = "ru")
 
     @Test fun findsOsakaAndSkipsServiceFolders() {
@@ -104,6 +111,50 @@ class CityRegistryTest {
         assertEquals(DayPhase.entries.map { it.name }.toSet(), m.presets.keys)
     }
 
+    @Test fun templateFollowsTheCurrentCityJsonSchema() {
+        // The template is what a new city starts from: it must spell out every key the code reads
+        // (the camera changed after M5: position, heightM, yawDeg, pitchDeg, fovDeg, minAspect, focusM).
+        val template = kotlinx.serialization.json.Json.parseToJsonElement(File(assets, "cities/_template/city.json").readText()).jsonObject
+        fun keysOf(d: kotlinx.serialization.descriptors.SerialDescriptor) = (0 until d.elementsCount).map(d::getElementName).toSet()
+        assertEquals(keysOf(CameraSpec.serializer().descriptor), template.getValue("camera").jsonObject.keys)
+        assertEquals(keysOf(FogSpec.serializer().descriptor), template.getValue("fog").jsonObject.keys)
+        assertEquals(keysOf(ThresholdsSpec.serializer().descriptor), template.getValue("thresholds").jsonObject.keys)
+        assertEquals(
+            setOf("winter", "spring", "summer", "autumnEarly", "autumnLate", "sakura", "frost"),
+            template.getValue("foliage").jsonObject.keys,
+        )
+        val preset = keysOf(PresetSpec.serializer().descriptor)
+        for ((phase, p) in template.getValue("presets").jsonObject) {
+            assertTrue("$phase: ${p.jsonObject.keys - preset}", preset.containsAll(p.jsonObject.keys))
+        }
+        // The template's own folder starts with "_": the registry never lists it.
+        assertNull(registry.find("template"))
+    }
+
+    @Test fun testCityIsJustAnAssetFolderOfTheDebugBuild() {
+        // M6: the second city lives in src/debug/assets only; the registry finds it like any other.
+        val debug = CityRegistry(MergedAssets(listOf(debugAssets, assets)), language = "ru")
+        assertEquals(listOf("osaka", "sapporo"), debug.cities.map { it.id })
+        val sapporo = debug.find("sapporo")!!
+        assertEquals("Саппоро · тестовый квартал", sapporo.sceneTitle)
+        assertEquals(Coordinates(43.062, 141.354), sapporo.coordinates)
+        assertTrue(File(debugAssets, sapporo.scenePath).isFile)
+        assertEquals("cities/sapporo/LICENSES.md", sapporo.licensesPath)
+        assertEquals("cities/sapporo/preview.png", sapporo.previewPath)
+        assertEquals("cities/osaka/preview.png", debug.find("osaka")!!.previewPath)
+        // A copy of Osaka's block (same camera) with its own palette, light and fog.
+        val osaka = debug.find("osaka")!!
+        assertEquals(osaka.camera, sapporo.camera)
+        assertTrue(osaka.presets != sapporo.presets)
+        assertTrue(osaka.sceneConfig.fog != sapporo.sceneConfig.fog)
+        assertTrue(osaka.sceneConfig.foliage != sapporo.sceneConfig.foliage)
+        for ((phase, p) in sapporo.presets) {
+            assertTrue("$phase: ${p.ibl}", File(assets, CityRegistry.iblPath(p.ibl)).isFile)
+        }
+        // The release build has Osaka only.
+        assertEquals(listOf("osaka"), registry.cities.map { it.id })
+    }
+
     @Test fun englishNamesAndFallbacks() {
         val en = CityRegistry(FileAssets(assets), language = "en").resolve(null)
         assertEquals("Osaka · Shinsekai", en.sceneTitle)
@@ -114,18 +165,31 @@ class CityRegistryTest {
     @Test fun newCityIsJustAFolder() {
         val osaka = File(assets, "cities/osaka/city.json").readText()
         val kyoto = osaka.replace("\"osaka\"", "\"kyoto\"").replace("Осака", "Киото")
+        val nara = osaka.replace("\"osaka\"", "\"nara\"").replace("Осака", "Нара")
         val reg = CityRegistry(
             MapAssets(
                 mapOf(
                     "cities/osaka/city.json" to osaka,
                     "cities/kyoto/city.json" to kyoto,
+                    "cities/nara/city.json" to nara,
+                    "cities/nara/preview.png" to "png",
                     "cities/broken/city.json" to "{ not json",
+                    "cities/empty/city.json" to "",
+                    "cities/wrongtypes/city.json" to osaka.replace("\"osaka\"", "\"wrongtypes\"").replace("34.652", "\"north\""),
+                    "cities/noscene/readme.txt" to "a folder without city.json",
                     "cities/_template/city.json" to osaka,
+                    "cities/_shared/ibl/day_clear_ibl.ktx" to "ktx",
                 ),
             ),
             language = "ru",
         )
-        assertEquals(listOf("kyoto", "osaka"), reg.cities.map { it.id })
+        // Every good folder, sorted by id; service folders, broken and incomplete ones are skipped
+        // without taking the others down.
+        assertEquals(listOf("kyoto", "nara", "osaka"), reg.cities.map { it.id })
+        assertEquals("cities/nara/preview.png", reg.find("nara")?.previewPath)
+        assertNull(reg.find("osaka")?.previewPath)
+        assertNull(reg.find("wrongtypes"))
+        assertNull(reg.find("empty"))
         assertEquals("Киото", reg.find("kyoto")?.name)
         assertNull(reg.find("broken"))
         assertNotNull(reg.find("osaka"))

@@ -10,6 +10,7 @@ Usage:
     python3 tools/scene/make_test_scene.py quarter app/src/main/assets/cities/osaka/scene.glb
     python3 tools/scene/make_test_scene.py quarter out.glb --no-snow   # input for snow_caps.py
     python3 tools/scene/make_test_scene.py quarter out.glb --no-snow --split out.json
+    python3 tools/scene/make_test_scene.py quarter app/src/debug/assets/cities/sapporo/scene.glb --palette sapporo
 
 Scenes:
     cube     M1: one cube on a plinth (surface, camera and stable area checks).
@@ -25,12 +26,15 @@ Scenes:
              --no-snow   without the snow layers (input for snow_caps.py)
              --split F   one node set per element (I<n>_*) and their boxes in JSON F,
                          for checking what the camera sees
+             --palette P colours: osaka (default) or sapporo — the same block, nodes and
+                         materials in a cool northern palette (the M6 test city)
 
 Units are metres, Y is up (glTF), the origin is the centre of the block at
 ground level. Colours come from a small palette; baked ambient occlusion is a
 darkening of vertex colours (COLOR_0) at the foot of walls and under tree crowns.
 The script is deterministic: the same seed gives the same file.
 """
+import colorsys
 import json
 import math
 import random
@@ -48,10 +52,73 @@ def srgb_to_linear(c):
     return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
 
 
-def hex_to_linear(hex_color):
+def _hex_to_linear_raw(hex_color):
     h = hex_color.lstrip("#")
     rgb = [int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4)]
     return [srgb_to_linear(c) for c in rgb]
+
+
+def hex_to_linear(hex_color):
+    """Surface colour (vertex colours, base colours) through the active palette."""
+    return _hex_to_linear_raw(palette_color(hex_color))
+
+
+# ---------------------------------------------------------------- palettes (M6)
+# A palette swaps surface colours at the moment they are written, so the geometry, the node
+# names and every random choice stay the same: `--palette sapporo` is the Osaka block in other
+# colours (the M6 test city). Emissive colours (windows, signs, lamps) are left as they are.
+# Unlisted colours go through the palette's fallback; neutral greys and white (foliage, snow,
+# white material factors) never change, so the app's tints work as on the original.
+
+def _cool_fallback(hex_color, desaturate=0.65, towards=(0.42, 0.50, 0.58), mix=0.18):
+    """Northern look for colours the table does not list: less saturated, a little slate blue."""
+    h = hex_color.lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+    hue, light, sat = colorsys.rgb_to_hls(r, g, b)
+    if sat < 0.12:
+        return hex_color
+    r, g, b = colorsys.hls_to_rgb(hue, light, sat * desaturate)
+    r, g, b = (c * (1 - mix) + t * mix for c, t in zip((r, g, b), towards))
+    return "#%02X%02X%02X" % tuple(int(round(max(0.0, min(1.0, c)) * 255)) for c in (r, g, b))
+
+
+PALETTES = {
+    # The original colours.
+    "osaka": ({}, None),
+    # Cool northern city: red brick, slate and steel-blue facades, dark green and teal roofs,
+    # grey-blue paving. Torii and lanterns keep their red.
+    "sapporo": ({
+        # facades
+        "#E9DFCC": "#D9DEE3", "#F1EEE8": "#EEF1F4", "#B9B8B2": "#8F99A3", "#D8C3A0": "#B7C4CF",
+        "#B46A4E": "#8E3B2E", "#A9C9B8": "#7FA3B5", "#9DB7C9": "#5E7E99", "#D99A8E": "#A8584A",
+        "#C9B79C": "#C2C7BD",
+        # roofs
+        "#A7A59E": "#7C848C", "#9C9A94": "#6F7880", "#8E9A8F": "#6C7A72",
+        "#4A5563": "#2F4A3C", "#55606B": "#3A4048", "#6A4B42": "#7A2E26", "#5E7D6A": "#2E5A6E",
+        # ground
+        "#55595F": "#4A4E55", "#C9C1B3": "#B9BEC2", "#BDB09A": "#A9AFB3", "#D3C7B2": "#C3C8CB",
+        "#8BA06A": "#6E8A62", "#9A968D": "#8C9095", "#6B4F3A": "#4F4440", "#8C8276": "#80848A",
+        "#A9A59C": "#9EA3A8", "#2E5B66": "#24485E",
+        # keep the shrine's reds
+        "#C8452F": "#C8452F", "#C8322B": "#C8322B",
+    }, _cool_fallback),
+}
+_palette = PALETTES["osaka"]
+
+
+def set_palette(name):
+    global _palette
+    if name not in PALETTES:
+        raise SystemExit("unknown palette '%s' (known: %s)" % (name, ", ".join(sorted(PALETTES))))
+    _palette = PALETTES[name]
+
+
+def palette_color(hex_color):
+    table, fallback = _palette
+    key = hex_color.upper()
+    if key in table:
+        return table[key]
+    return fallback(key) if fallback else hex_color
 
 
 class Material:
@@ -73,7 +140,7 @@ class Material:
             },
         }
         if self.emissive:
-            m["emissiveFactor"] = hex_to_linear(self.emissive)
+            m["emissiveFactor"] = _hex_to_linear_raw(self.emissive)
             if self.emissive_strength != 1.0:
                 m["extensions"] = {"KHR_materials_emissive_strength": {"emissiveStrength": self.emissive_strength}}
         return m
@@ -1203,6 +1270,8 @@ def _darker(color, k=0.85):
 
 
 def build_quarter(args):
+    if "--palette" in args:
+        set_palette(args[args.index("--palette") + 1])
     q = Quarter(seed=7, snow="--no-snow" not in args, split="--split" in args)
     result = q.build()
     if q.split:

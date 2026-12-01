@@ -1,0 +1,47 @@
+{
+  "id": "sapporo",
+  "name": { "ru": "Саппоро (тест)", "en": "Sapporo (test)" },
+  "scene": {
+    "title": { "ru": "Саппоро · тестовый квартал", "en": "Sapporo · test block" },
+    "file": "scene.glb",
+    "lat": 43.062, "lon": 141.354
+  },
+  "camera": { "position": [104, 124], "heightM": 9.5, "yawDeg": -24, "pitchDeg": 1.5, "fovDeg": 38, "minAspect": 1, "focusM": 0 },
+  "presets": {
+    "NIGHT": {
+      "sunAzimuth": 200, "sunElevation": 35, "sunColor": "#A9C4FF", "sunIntensity": 300,
+      "ibl": "night", "iblIntensity": 1500, "background": "#0F1A2A", "ev": 10.0,
+      "emissive": true, "bloom": true, "shadows": false, "darkModeEv": 0.0,
+      "grading": { "contrast": 1.05, "saturation": 0.9, "temperature": -0.18, "tint": 0.0 }
+    },
+    "DAWN": {
+      "sunAzimuth": 115, "sunElevation": 10, "sunColor": "#FFD2B8", "sunIntensity": 40000,
+      "ibl": "day_clear", "iblIntensity": 5500, "background": "#D9D6E4", "ev": 13.6,
+      "emissive": false, "bloom": false, "shadows": true, "darkModeEv": 0.5,
+      "grading": { "saturation": 0.95, "temperature": -0.02, "tint": 0.03 }
+    },
+    "DAY": {
+      "sunAzimuth": 170, "sunElevation": 38, "sunColor": "#F4F6FF", "sunIntensity": 95000,
+      "ibl": "day_clear", "iblIntensity": 8500, "background": "#C4D6E6", "ev": 14.7,
+      "emissive": false, "bloom": false, "shadows": true, "darkModeEv": 1.0,
+      "grading": { "saturation": 0.95, "vibrance": 1.0, "temperature": -0.06 }
+    },
+    "GOLDEN": {
+      "sunAzimuth": 215, "sunElevation": 16, "sunColor": "#FFB97A", "sunIntensity": 65000,
+      "ibl": "day_clear", "iblIntensity": 7000, "background": "#E9D3BE", "ev": 14.0,
+      "emissive": false, "bloom": false, "shadows": true, "darkModeEv": 1.0,
+      "grading": { "saturation": 1.05, "temperature": 0.08 }
+    },
+    "DUSK": {
+      "sunAzimuth": 250, "sunElevation": 6, "sunColor": "#C9A0D8", "sunIntensity": 14000,
+      "ibl": "night", "iblIntensity": 18000, "background": "#3E4A72", "ev": 12.2,
+      "emissive": true, "bloom": true, "shadows": true, "darkModeEv": 0.5,
+      "grading": { "saturation": 0.95, "temperature": -0.1, "tint": 0.04 }
+    }
+  },
+  "foliage": { "winter": "#5E6B55", "spring": "#8FBF6A", "summer": "#3E7536",
+               "autumnEarly": "#C2A33A", "autumnLate": "#A8402A", "sakura": "#F2C4D4", "frost": "#E4ECF4" },
+  "fog": { "haze": 0.003, "fog": 0.014, "hazeMaxOpacity": 0.26, "fogMaxOpacity": 0.82 },
+  "thresholds": { "snowOnC": 0, "snowHeavyC": -4, "snowOffC": 2, "snowOffHoldMin": 240,
+                  "wetHoldMin": 30, "hazeCloudPct": 75 }
+}

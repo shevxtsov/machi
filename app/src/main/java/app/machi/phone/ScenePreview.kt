@@ -19,6 +19,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,13 +34,15 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import app.machi.appGraph
-import app.machi.city.City
 import app.machi.data.car.MotionState
 import app.machi.debug.CameraMoves
 import app.machi.render.LiveMode
 import app.machi.render.PixelRect
 import app.machi.render.SceneRenderer
+import app.machi.render.followCity
 import app.machi.scene.SceneFrame
 import app.machi.scene.weatherKey
 import com.google.android.filament.android.UiHelper
@@ -48,6 +51,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
 
 /** Fraction of the phone preview covered by the simulated card panel (left side in landscape, bottom in portrait). */
 private const val PANEL_FRACTION = 0.4f
@@ -75,8 +79,10 @@ const val LIVE_NAME = "phone"
 private val PHONE_MOTION = MutableStateFlow(MotionState.UNKNOWN)
 
 /**
- * Phone preview: the same SceneRenderer as in the car, drawing into a SurfaceView, with the
- * same city and the same scene flow (weather and its history, time of day, debug overrides).
+ * Phone preview: the same SceneRenderer as in the car, drawing into a SurfaceView, following the
+ * same chosen city ([followCity]: a city picked in the settings replaces the scene here too, no
+ * restart) and the same scene flow (weather and its history, time of day, debug overrides).
+ * [onFrame] gets every frame put on screen, for the text under the preview.
  * With [simulatePanel] a translucent box stands in for the Android Auto card panel and the
  * stable area passed to the renderer excludes it — the city's view is framed into the rest.
  * [surface] gives the preview the shape (and the panel) of a car screen.
@@ -86,14 +92,13 @@ private val PHONE_MOTION = MutableStateFlow(MotionState.UNKNOWN)
  */
 @Composable
 fun ScenePreview(
-    city: City,
-    frame: SceneFrame?,
     simulatePanel: Boolean,
     modifier: Modifier = Modifier,
     surface: PreviewSurface = PreviewSurface.PHONE,
     /** Debug camera gestures (debug builds): look, walk, zoom; see [CameraMoves]. */
     cameraGestures: Boolean = false,
     onRendererReady: (SceneRenderer) -> Unit = {},
+    onFrame: (SceneFrame) -> Unit = {},
 ) {
     val context = LocalContext.current.applicationContext
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -138,13 +143,20 @@ fun ScenePreview(
         }
     }
 
-    LaunchedEffect(renderer, city) { renderer.loadCity(city) }
-    // The debug camera (debug builds only; in release there never is one).
-    LaunchedEffect(renderer, city) { graph.debugCamera.pose(city.id).collect(renderer::setCameraOverride) }
-    LaunchedEffect(renderer, frame) {
-        frame?.let {
-            renderer.setFrame(it)
-            live.setWeather(it.state.weatherKey)
+    val city by graph.city.collectAsStateWithLifecycle()
+    val latestOnFrame by rememberUpdatedState(onFrame)
+    LaunchedEffect(renderer, lifecycleOwner) {
+        // Phone preview has no host theme: dark mode off, as in DHU's day mode. The debug camera
+        // exists in debug builds only (in release there never is one).
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            renderer.followCity(
+                city = graph.sceneCity,
+                frames = { graph.scene(it, flowOf(false)) },
+                cameraOverride = { graph.debugCamera.pose(it.id) },
+            ) { _, frame ->
+                live.setWeather(frame.state.weatherKey)
+                latestOnFrame(frame)
+            }
         }
     }
 

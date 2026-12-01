@@ -48,10 +48,10 @@ import app.machi.render.RenderStats
 import app.machi.render.SceneRenderer
 import app.machi.render.ThermalLevel
 import app.machi.scene.DayPhase
+import app.machi.scene.SceneFrame
 import app.machi.scene.WeatherHistory
 import app.machi.settings.DebugOverrides
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.flowOf
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -68,8 +68,7 @@ fun DebugScreen() {
     val graph = LocalContext.current.appGraph
     var renderer by remember { mutableStateOf<SceneRenderer?>(null) }
     val city by graph.city.collectAsStateWithLifecycle()
-    val sceneFlow = remember(city) { graph.scene(city, flowOf(false)) }
-    val frame by sceneFlow.collectAsStateWithLifecycle(initialValue = null)
+    var frame by remember { mutableStateOf<SceneFrame?>(null) }
     val o by graph.debug.overrides.collectAsStateWithLifecycle()
     val lab by graph.debugLab.state.collectAsStateWithLifecycle()
     val stats by (renderer?.stats ?: EMPTY_STATS).collectAsStateWithLifecycle()
@@ -82,11 +81,10 @@ fun DebugScreen() {
     Column {
         Box(Modifier.fillMaxWidth().weight(0.45f)) {
             ScenePreview(
-                city = city,
-                frame = frame,
                 simulatePanel = false,
                 modifier = Modifier.fillMaxSize(),
                 onRendererReady = { renderer = it },
+                onFrame = { frame = it },
             )
             lab.run?.let { r ->
                 Overlay(
@@ -129,6 +127,11 @@ fun DebugScreen() {
             }
 
             HistoryRow(lab, graph.debugLab, city.sceneConfig.thresholds, !running)
+
+            stats.engine?.let { e ->
+                // Filament's own counts when the city went on screen: switching back and forth must repeat them.
+                Text("Движок (${stats.cityId}): $e", style = MaterialTheme.typography.bodySmall)
+            }
 
             Section("Живой режим")
             for ((name, status) in liveModes.entries.sortedBy { it.key }) {

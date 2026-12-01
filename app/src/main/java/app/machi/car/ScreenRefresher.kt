@@ -21,6 +21,9 @@ class ScreenRefresher<T>(
     /** What onGetTemplate should render; null until the first content arrives. */
     val shown: T? get() = throttle.shown
 
+    /** What the screen shows before anything was submitted (no invalidate for it). */
+    fun seed(content: T) = throttle.seed(content)
+
     fun submit(content: T) {
         val wait = throttle.submit(content, uptime()) ?: return
         if (job?.isActive == true) return // the pending flush will pick up the newest content

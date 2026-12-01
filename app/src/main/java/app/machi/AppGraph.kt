@@ -54,11 +54,22 @@ class AppGraph(context: Context) {
     /** Cities found in assets/cities/ (city.json files are small; read once). */
     val cities = CityRegistry(AndroidAssetSource(app.assets))
 
-    /** The chosen city (the first one until the user picks another). */
+    /**
+     * The chosen city (the first one by id until the user picks another). Starts with that first
+     * city while the settings are being read: fine for titles and lists, not for loading a scene.
+     */
     val city: StateFlow<City> = settings.settings
         .map { cities.resolve(it.cityId) }
         .distinctUntilChanged()
         .stateIn(scope, SharingStarted.Eagerly, cities.resolve(null))
+
+    /**
+     * The chosen city for the renderers (M6): only stored choices, so a cold start loads the scene
+     * of the city that was picked last, not the default one first.
+     */
+    val sceneCity: Flow<City> = settings.stored
+        .map { cities.resolve(it.cityId) }
+        .distinctUntilChanged()
 
     val weather = WeatherRepository(
         api = OpenMeteoApi(),

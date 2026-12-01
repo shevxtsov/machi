@@ -18,7 +18,7 @@ import java.io.FileNotFoundException
 data class City(
     val id: String,
     val name: String,
-    /** Card panel title in Android Auto, e.g. "Осака · Синсэкай". Fixed for the session. */
+    /** Card panel title in Android Auto, e.g. "Осака · Синсэкай"; changes only with the city. */
     val sceneTitle: String,
     /** Asset path of the .glb. */
     val scenePath: String,
@@ -30,6 +30,8 @@ data class City(
     val sceneConfig: SceneConfig,
     /** Asset path of the city's LICENSES.md, if present. */
     val licensesPath: String?,
+    /** Asset path of preview.png (a frame from the phone preview, shown in the city list), if present. */
+    val previewPath: String? = null,
 )
 
 /** Read-only view of the asset tree, so the registry can be tested on the JVM with plain files. */
@@ -99,6 +101,7 @@ class CityRegistry(
             presets = presets,
             sceneConfig = m.sceneConfig(),
             licensesPath = if (LICENSES in files) "$ROOT/$folder/$LICENSES" else null,
+            previewPath = if (PREVIEW in files) "$ROOT/$folder/$PREVIEW" else null,
         )
     }
 
@@ -110,6 +113,7 @@ class CityRegistry(
         const val ROOT = "cities"
         const val MANIFEST = "city.json"
         const val LICENSES = "LICENSES.md"
+        const val PREVIEW = "preview.png"
 
         /** IBL sets shared by all cities: cities/_shared/ibl/<name>_ibl.ktx. */
         fun iblPath(name: String) = "$ROOT/_shared/ibl/${name}_ibl.ktx"

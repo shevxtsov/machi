@@ -34,12 +34,24 @@ class IblLibrary(private val engine: Engine) {
 
     operator fun get(name: String): IndirectLight? = bundles[name]?.indirectLight
 
+    /**
+     * Destroys the sets not in [keep] (a new city that does not use them). The caller makes sure
+     * none of them is the Scene's IndirectLight at that moment.
+     */
+    fun retain(keep: Set<String>) {
+        val drop = bundles.keys - keep
+        for (name in drop) bundles.remove(name)?.let(::destroy)
+        if (drop.isNotEmpty()) Log.i(TAG, "IBL sets destroyed: $drop")
+    }
+
     fun destroy() {
-        for (b in bundles.values) {
-            b.indirectLight?.let(engine::destroyIndirectLight)
-            b.cubemap?.let(engine::destroyTexture)
-        }
+        bundles.values.forEach(::destroy)
         bundles.clear()
+    }
+
+    private fun destroy(b: KTX1Loader.IndirectLightBundle) {
+        b.indirectLight?.let(engine::destroyIndirectLight)
+        b.cubemap?.let(engine::destroyTexture)
     }
 
     private companion object {

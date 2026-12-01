@@ -1,7 +1,7 @@
 # Machi
 
 Личное приложение для Android Auto: стилизованная 3D-диорама квартала Осаки (Filament)
-и карточки с данными машины и погодой. Ставится вручную, в Google Play не публикуется.
+и карточки с данными машины и погодой. Города подключаются папками ассетов и переключаются без перезапуска. Ставится вручную, в Google Play не публикуется.
 
 Полная постановка — в файле
 [`Android Auto 3D-квартал, погода и данные машины — постановка для Claude Code.md`](./Android%20Auto%203D-квартал,%20погода%20и%20данные%20машины%20—%20постановка%20для%20Claude%20Code.md).
@@ -17,7 +17,7 @@
 | M4 · Погода меняет сцену | код готов, 161 тест зелёный, все строки «Погода → сцена» проверены в превью на эмуляторе; ждёт проверки в DHU |
 | M5 · Живой режим на стоянке | код готов, 214 тестов зелёные; на эмуляторе через отладку проверены 30/20 fps, выход в статику, нагрев, настройка, 10-минутная пауза, дождь, снег, листва; ждёт проверки в DHU и теста на прогрев на телефоне |
 | Камера (после M5) · вид с высоты 2–3 этажей | код готов, 220 тестов зелёные, release + lint зелёные; ракурс выбран пользователем по скриншотам; на эмуляторе проверены все размеры экрана, день, ночь, дождь, снег, туман; ждёт проверки в DHU |
-| M6 · Несколько городов | — |
+| M6 · Несколько городов | код готов, 237 тестов зелёные, release + lint зелёные; в превью на эмуляторе проверены смена Осака ↔ Саппоро (тест) туда-обратно (1 кадр на смену, 0 в простое, счётчики Filament и память не растут), день, ночь, снег, отладочная камера по городам, холодный старт с сохранённым городом; ждёт проверки в DHU (экраны выбора города, заголовок панели) |
 
 ## Стек
 
@@ -35,6 +35,13 @@ export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 ./gradlew :app:testDebugUnitTest    # unit-тесты (JVM + Robolectric)
 ./gradlew :app:assembleRelease      # release + lint
 adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+Если демон Gradle падает с `Internal Error (assembler_aarch64.hpp…) Field too big for insn` (баг JIT в JBR 17.0.10 на
+Apple Silicon, ловится на lint), помогает исключить один метод из JIT:
+
+```bash
+./gradlew "-Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8 -XX:CompileCommand=quiet -XX:CompileCommand=exclude,org.jetbrains.uast.kotlin.FirKotlinUastResolveProviderService::getArgumentForParameter" :app:lintRelease
 ```
 
 ## Проверка в DHU
@@ -97,6 +104,19 @@ tools/dhu/run_dhu.sh 1280x720     # также 800x480, 1920x1080, wide
 6. Через 10 минут анимации — пауза («10 минут анимации — пауза…»); `speed 10`, затем `speed 0` — снова
    анимация через 5 с. Смена погоды тоже снимает паузу.
 
+Что проверить на M6 (несколько городов; тестовый город есть только в debug-сборке):
+
+1. Настройки → «Город» (в строке — текущий город) → список: «Осака», «Саппоро (тест)», выбран текущий.
+   Выбрать другой → возврат в настройки, в строке новый город; «Назад» → тот же главный экран: сцена нового города,
+   заголовок панели — его название сцены, карточки и их значения те же, без ошибок шаблонов.
+2. Туда-обратно несколько раз, в движении (`speed 10`): на каждую смену один `SceneRenderer: frame #…` после строки
+   `City … on screen after … ms: …`; в строке счётчики Filament одинаковые для одного и того же города.
+3. На стоянке (`speed 0`, анимация идёт): смена города не останавливает анимацию, новый город появляется сразу целиком.
+4. Город на телефоне («Настройки» или чипы на вкладке «Превью»), пока в DHU открыт главный экран: сцена и заголовок
+   меняются сразу. **Сменить так 6+ раз подряд** и посмотреть, нет ли ошибки «слишком много шагов» (см. OPEN_QUESTIONS,
+   M6): по документации смена заголовка `GridTemplate` без возврата назад — новый шаг.
+5. «Погода: в городе сцены»: после смены города карточка погоды показывает погоду нового города (через запрос).
+
 **Тест на прогрев (на телефоне, 30 минут).** Телефон на зарядке, DHU или машина на стоянке
 (`speed 0`), открыт экран Machi с анимацией. В начале и в конце:
 
@@ -118,7 +138,8 @@ CPU-время кадра видно и в logcat (`animated: … CPU avg/max`) 
 
 Город — папка `app/src/main/assets/cities/<id>/` с `city.json`, `scene.glb`, `preview.png`,
 `LICENSES.md`. `CityRegistry` находит папки сам; папки с `_` в начале — служебные
-(`_shared/ibl` — наборы IBL, `_template` — шаблон нового города). Код не знает город по имени.
+(`_shared/ibl` — наборы IBL, `_template` — шаблон нового города, см. его `README.md`). Код не знает
+город по имени. Папка с битым `city.json` пропускается (ошибка в logcat), остальные города работают.
 
 `city.json`: названия, заголовок сцены для панели карточек, координаты (для режима «погода в
 городе сцены»), камера и пять пресетов времени суток (`NIGHT`, `DAWN`, `DAY`, `GOLDEN`, `DUSK`):
@@ -129,6 +150,29 @@ CPU-время кадра видно и в logcat (`animated: … CPU avg/max`) 
 постановки): `foliage` (листва по сезонам, сакура, иней), `fog` (плотность дымки и тумана на метр,
 `hazeMaxOpacity` / `fogMaxOpacity`), `thresholds` (`snowOnC`, `snowHeavyC`, `snowOffC`,
 `snowOffHoldMin`, `wetHoldMin`, `hazeCloudPct`).
+
+### Несколько городов (M6)
+
+- **Выбор.** В Android Auto: «Настройки» → «Город» → список-радио из `CityRegistry` (выбор сохраняется и возвращает
+  в настройки; глубина главный → настройки → город — три шаблона). На телефоне: «Настройки» → «Город» (с картинкой
+  `preview.png`) и чипы городов на вкладке «Превью». Значение одно — `SettingsRepository.cityId` в общем DataStore,
+  поэтому город, выбранный на телефоне, сразу меняется и в машине, и наоборот.
+- **Смена без перезапуска.** Машинная поверхность и превью держат рендер на выбранном городе (`render/FollowCity`):
+  новый город грузится асинхронно, как при старте, *за* показанным; пока он грузится, на экране остаётся старый (кадры
+  не рисуются, vsync только двигает загрузчик). Когда сцена готова, в одном кадре меняются сцена, свет, ColorGrading,
+  камера из `city.json` и кадр погоды, посчитанный для нового города (`render/CitySwitch`). Старый ассет уничтожается
+  вместе с инстансами материалов листвы и снега, его ColorGrading и ненужными новому городу наборами IBL. В движении
+  смена — один кадр; на стоянке анимация не прерывается. Заголовок панели карточек — название сцены нового города: тот
+  же `MainScreen`, тот же тип шаблона, те же карточки и их заголовки (см. OPEN_QUESTIONS про счёт шагов хостом).
+  В режиме «погода в городе сцены» погода запрашивается для нового города (сдвиг > 10 км).
+- **Отладочная камера** хранит позу по id города и не переходит в другой город (рендер забывает позу при смене
+  города, новую получает только для нового).
+- **Проверка утечек.** При каждой смене города в logcat (`SceneRenderer`) и на вкладке «Отладка» («Движок») —
+  счётчики Filament: сущности, VB/IB, текстуры, материалы, IBL, ColorGrading, свои инстансы материалов. Для одного и
+  того же города они должны повторяться.
+- **Тестовый город `sapporo`** — тот же квартал в холодной северной палитре (`make_test_scene.py --palette sapporo`),
+  свои пресеты, туман, листва, пороги, координаты Саппоро. Лежит в `app/src/debug/assets/cities/sapporo/`: есть только
+  в debug-сборке, release-APK не растёт на 4,3 МБ. Добавлен одной папкой, без правок кода.
 
 ### Погода → сцена
 
@@ -197,6 +241,7 @@ DataStore и переживает перезапуск; отладка ведё�
 
 ```bash
 python3 tools/scene/make_test_scene.py quarter app/src/main/assets/cities/osaka/scene.glb
+python3 tools/scene/make_test_scene.py quarter app/src/debug/assets/cities/sapporo/scene.glb --palette sapporo  # тестовый город M6
 python3 tools/scene/make_test_scene.py cube /tmp/test_cube.glb     # сцена M1
 python3 tools/scene/make_test_scene.py quarter /tmp/q.glb --no-snow --split /tmp/q.json  # для проверки видимости
 ```
@@ -211,7 +256,9 @@ python3 tools/scene/make_test_scene.py quarter /tmp/q.glb --no-snow --split /tmp
 и святилища); `SNOW_GROUND_*` — белый покров дворов, тротуаров и улиц, валы вдоль бордюров и пятна. Коробка
 `FX_PRECIP_VOLUME` — пустой узел: единичный куб, растянутый на 100 × 32 × 120 м и повёрнутый к камере (10–130 м перед
 ней); сам не рисуется, по нему ставятся частицы дождя и снега (M5). Режим `--split` даёт каждому зданию свои узлы и
-JSON с их габаритами — по нему рендером с цветом-номером проверяется, что видит камера.
+JSON с их габаритами — по нему рендером с цветом-номером проверяется, что видит камера. `--palette` меняет только цвета
+поверхностей (цвета вершин и базовые цвета; подсветка и нейтральные серые не трогаются): узлы, материалы и случайные
+выборы те же, без ключа файл байт-в-байт прежний.
 
 ### Скрипты Blender
 
@@ -237,7 +284,7 @@ Poly Haven (CC0). Как скачать утилиты и пересобрать
 ```
 app/src/main/java/app/machi/
   car/            MachiCarAppService, MachiSession, MainScreen, PermissionScreen,
-                  SettingsScreen, DiagnosticsScreen, CardsTemplateBuilder, CardFormatter,
+                  SettingsScreen, CityScreen (выбор города), DiagnosticsScreen, CardsTemplateBuilder, CardFormatter,
                   Cards (набор карточек, троттлинг), CarSurfaceHost, DiagnosticsText
   city/           CityRegistry (assets/cities/*/city.json), CityManifest, City
   data/car/       CarDataRepository, CarSnapshot, MotionDetector (+ SpeedDelivery)
@@ -252,19 +299,22 @@ app/src/main/java/app/machi/
   debug/          DebugLab (переопределения → своя погода и история, часы отладки, прогон),
                   DebugScenarios (строки таблицы «Погода → сцена»), DebugWeather,
                   DebugCamera + CameraMoves (отладочная камера превью, жесты)
-  render/         SceneRenderer (Filament, снег, туман, живой режим), CameraRig (поза из city.json →
+  render/         SceneRenderer (Filament, снег, туман, живой режим, смена города), CitySwitch + FollowCity
+                  (город на экране и загружаемый, порядок «загрузить → камера → кадры»), CameraRig (поза из city.json →
                   кадр в стабильной области), FrameScheduler
                   (ON_DEMAND / ANIMATED), AnimationPolicy, LiveMode + LiveRegistry, ThermalGovernor +
                   ThermalMonitor + ThermalLog, RenderQuality, Transitions (рампы, частицы), PrecipMesh,
                   LiveEffects (свои материалы, слой осадков, листва, снег), IblLibrary,
                   MaterialController + MaterialLook, GlbMaterials, AgxInverse, Colors, ThermalLevel
-  phone/          MainActivity, PreviewScreen (формы экранов машины, отладочная камера), DebugScreen
+  phone/          MainActivity, PreviewScreen (чипы городов, формы экранов машины, отладочная камера), DebugScreen
                   (только debug), ScenePreview,
                   SceneStateText, SettingsScreen, DiagnosticsScreen, AboutScreen (Compose)
 app/src/main/assets/cities/
   _shared/ibl/    day_clear_ibl.ktx, day_overcast_ibl.ktx, night_ibl.ktx, LICENSES.md
   _template/      шаблон папки города
   osaka/          city.json, scene.glb, preview.png, LICENSES.md
+app/src/debug/assets/cities/
+  sapporo/        тестовый город M6 (только debug): city.json, scene.glb, preview.png, LICENSES.md
 app/src/main/assets/materials/  foliage, precipitation, snow (.filamat, собраны matc 1.81.0)
 tools/
   scene/          генератор тестовых .glb

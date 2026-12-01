@@ -11,12 +11,15 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import app.machi.appGraph
-import app.machi.city.City
 import app.machi.data.car.CarDataRepository
 import app.machi.render.LiveMode
 import app.machi.render.SceneRenderer
+import app.machi.render.followCity
 import app.machi.scene.weatherKey
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 /**
@@ -29,7 +32,10 @@ import kotlinx.coroutines.launch
  * frames in the same callback. The speed listener runs while the main screen (or diagnostics) is
  * shown, as in M2; when no screen listens (settings open) motion is UNKNOWN and the scene is static.
  *
- * The city (scene, title, coordinates) is fixed for the session, like the card panel title.
+ * The city follows the settings (M6): a city chosen in Android Auto or on the phone replaces the
+ * scene, its light and camera, the card panel title and (in "weather in the scene's city" mode) the
+ * weather without restarting anything. The main screen stays the same screen and only refreshes its
+ * template; while the settings screen is on top, the new title is simply there when the user comes back.
  */
 class MachiSession : Session() {
 
@@ -65,12 +71,10 @@ class MachiSession : Session() {
         })
     }
 
-    private lateinit var city: City
-
     override fun onCreateScreen(intent: Intent): Screen {
-        city = graph.city.value
         darkMode.value = carContext.isDarkMode
-        val sceneRenderer = SceneRenderer(carContext).also { it.loadCity(city) }
+        // The scene is loaded by followCity below, as soon as the stored city is known.
+        val sceneRenderer = SceneRenderer(carContext)
         renderer = sceneRenderer
         surfaceHost = CarSurfaceHost(carContext, sceneRenderer).also { it.register() }
         carData = CarDataRepository(carContext, graph.diagnostics, lifecycleScope)
@@ -94,22 +98,21 @@ class MachiSession : Session() {
             override fun onStop(owner: LifecycleOwner) = liveMode.setVisible(false)
         })
         lifecycleScope.launch {
-            // The debug camera tuned on the phone (debug builds only), so DHU shows the same view.
-            graph.debugCamera.pose(city.id).collect(sceneRenderer::setCameraOverride)
-        }
-        lifecycleScope.launch {
-            // The scene follows weather, time of day, debug overrides and the host theme while visible.
+            // While visible the scene follows the chosen city, its weather, time of day, debug
+            // overrides, the host theme, and the debug camera tuned on the phone (debug builds only,
+            // so DHU shows the same view).
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                graph.scene(city, darkMode).collect {
-                    sceneRenderer.setFrame(it)
-                    liveMode.setWeather(it.state.weatherKey)
-                }
+                sceneRenderer.followCity(
+                    city = graph.sceneCity,
+                    frames = { graph.scene(it, darkMode) },
+                    cameraOverride = { graph.debugCamera.pose(it.id) },
+                ) { _, frame -> liveMode.setWeather(frame.state.weatherKey) }
             }
         }
 
         val main = MainScreen(
             carContext = carContext,
-            sceneTitle = city.sceneTitle,
+            sceneTitle = sceneTitle,
             carData = carData,
             weather = graph.weather.state,
             onRefreshWeather = graph.weather::refresh,
@@ -122,8 +125,20 @@ class MachiSession : Session() {
         return PermissionScreen(carContext, missing) { graph.location.onPermissionMaybeChanged() }
     }
 
-    private fun settingsScreen(): Screen =
-        SettingsScreen(carContext, graph.settings, city.name, ::diagnosticsScreen)
+    /** The card panel title: the scene name of the chosen city. */
+    private val sceneTitle by lazy {
+        graph.city.map { it.sceneTitle }.stateIn(lifecycleScope, SharingStarted.Eagerly, graph.city.value.sceneTitle)
+    }
+
+    private fun settingsScreen(): Screen = SettingsScreen(
+        carContext = carContext,
+        settings = graph.settings,
+        city = graph.city,
+        cityScreen = ::cityScreen,
+        diagnosticsScreen = ::diagnosticsScreen,
+    )
+
+    private fun cityScreen(): Screen = CityScreen(carContext, graph.cities.cities, graph.city, graph.settings::setCity)
 
     private fun diagnosticsScreen(): Screen = DiagnosticsScreen(
         carContext = carContext,

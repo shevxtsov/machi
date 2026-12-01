@@ -40,15 +40,16 @@ import app.machi.debug.CameraMoves
 import app.machi.render.CameraSetup
 import app.machi.render.RenderStats
 import app.machi.render.SceneRenderer
+import app.machi.scene.SceneFrame
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.flowOf
 import java.util.Locale
 
 /**
  * The scene with the current weather, and its SceneState as text. Debug overrides live on their
- * own tab. The preview can take the shape of a car screen (with its card panel). In debug builds
- * the camera follows gestures and its pose can be copied into city.json.
+ * own tab. The preview can take the shape of a car screen (with its card panel). With more than one
+ * city, chips switch the city in place (the setting shared with Android Auto). In debug builds the
+ * camera follows gestures and its pose (per city) can be copied into city.json.
  */
 @Composable
 fun PreviewScreen() {
@@ -58,9 +59,8 @@ fun PreviewScreen() {
     var surface by rememberSaveable { mutableStateOf(PreviewSurface.PHONE) }
     var renderer by remember { mutableStateOf<SceneRenderer?>(null) }
     val city by graph.city.collectAsStateWithLifecycle()
-    // Phone preview has no host theme: dark mode off, as in DHU's day mode.
-    val sceneFlow = remember(city) { graph.scene(city, flowOf(false)) }
-    val frame by sceneFlow.collectAsStateWithLifecycle(initialValue = null)
+    // The frame on screen (for the text below), from the preview: always of the city it shows.
+    var frame by remember { mutableStateOf<SceneFrame?>(null) }
     val lab by graph.debugLab.state.collectAsStateWithLifecycle()
     val stats by (renderer?.stats ?: EMPTY_STATS).collectAsStateWithLifecycle()
     val weather by graph.weather.state.collectAsStateWithLifecycle()
@@ -70,19 +70,27 @@ fun PreviewScreen() {
 
     Column {
         ScenePreview(
-            city = city,
-            frame = frame,
             simulatePanel = simulatePanel,
             modifier = Modifier.fillMaxWidth().weight(1f),
             surface = surface,
             cameraGestures = BuildConfig.DEBUG,
             onRendererReady = { renderer = it },
+            onFrame = { frame = it },
         )
         Column(
             Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(city.sceneTitle, style = MaterialTheme.typography.titleMedium)
+            if (graph.cities.cities.size > 1) {
+                // The same choice as in the settings (shared with Android Auto): the preview switches
+                // city in place, the way the car does.
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    graph.cities.cities.forEach { c ->
+                        FilterChip(selected = c.id == city.id, onClick = { graph.settings.setCity(c.id) }, label = { Text(c.name) })
+                    }
+                }
+            }
             Text(
                 "Погода: " + CardFormatter.weather(weather, System.currentTimeMillis()) +
                     (weather?.let { "  ·  обновлено ${CardFormatter.age(it.ageMs(System.currentTimeMillis()))} назад" } ?: "") +

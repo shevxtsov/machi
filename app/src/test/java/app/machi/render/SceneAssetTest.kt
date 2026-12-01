@@ -142,4 +142,22 @@ class SceneAssetTest {
         )
         assertEquals(mapOf("N" to listOf(true, false)), t.nodeVertexColors)
     }
+
+    @Test fun testCityIsTheSameBlockInAnotherPalette() {
+        // M6: the debug-only second city is generated with `--palette sapporo` from the same seed:
+        // the same nodes, materials and snow layers (so everything the app looks for is there), other colours.
+        val other = File("src/debug/assets/cities/sapporo/scene.glb").readBytes()
+        val t = GlbMaterials.parse(other)
+        assertEquals(table.nodeMaterials, t.nodeMaterials)
+        assertEquals(table.nodeVertexColors, t.nodeVertexColors)
+        assertEquals(table.materials.keys, t.materials.keys)
+        for ((name, info) in table.materials) {
+            val o = t.materials.getValue(name)
+            assertEquals(name, info.emissive, o.emissive)
+            assertEquals(name, info.roughness, o.roughness)
+        }
+        assertTrue(table.materials.getValue("M_Water_Canal").baseColor != t.materials.getValue("M_Water_Canal").baseColor)
+        assertFalse("vertex colours differ", bytes.contentEquals(other))
+        assertTrue(other.size <= 15_000_000)
+    }
 }
