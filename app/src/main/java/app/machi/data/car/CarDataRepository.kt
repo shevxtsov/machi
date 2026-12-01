@@ -33,10 +33,15 @@ interface CarDataSource {
     val snapshot: StateFlow<CarSnapshot>
     val motion: StateFlow<MotionState>
 
+    /** How the host delivers speed (diagnostics, OPEN_QUESTIONS №11). */
+    val speedDelivery: StateFlow<SpeedDelivery> get() = NO_DELIVERY_INFO
+
     /** Screens call this on ON_START and [release] on ON_STOP; listeners run while anyone holds it. */
     fun acquire()
     fun release()
 }
+
+private val NO_DELIVERY_INFO: StateFlow<SpeedDelivery> = MutableStateFlow(SpeedDelivery.NONE)
 
 fun CarDataSource.bindTo(lifecycle: Lifecycle) {
     lifecycle.addObserver(object : DefaultLifecycleObserver {
@@ -62,6 +67,8 @@ class CarDataRepository(
     private val detector = MotionDetector()
     private val _motion = MutableStateFlow(MotionState.UNKNOWN)
     override val motion: StateFlow<MotionState> = _motion.asStateFlow()
+    private val _speedDelivery = MutableStateFlow(SpeedDelivery.NONE)
+    override val speedDelivery: StateFlow<SpeedDelivery> = _speedDelivery.asStateFlow()
     private var motionTimer: Job? = null
 
     private val executor = ContextCompat.getMainExecutor(carContext)
@@ -177,18 +184,23 @@ class CarDataRepository(
     }
 
     private fun unsubscribe() {
-        val info = carInfo ?: return
-        for (group in subscribed) {
-            runCatching {
-                when (group) {
-                    Group.SPEED -> info.removeSpeedListener(speedListener)
-                    Group.ENERGY -> info.removeEnergyLevelListener(energyListener)
-                    Group.MILEAGE -> info.removeMileageListener(mileageListener)
-                }
-            }.onFailure { Log.w(TAG, "remove $group listener failed", it) }
+        val info = carInfo
+        if (info != null) {
+            for (group in subscribed) {
+                runCatching {
+                    when (group) {
+                        Group.SPEED -> info.removeSpeedListener(speedListener)
+                        Group.ENERGY -> info.removeEnergyLevelListener(energyListener)
+                        Group.MILEAGE -> info.removeMileageListener(mileageListener)
+                    }
+                }.onFailure { Log.w(TAG, "remove $group listener failed", it) }
+            }
         }
         subscribed.clear()
         motionTimer?.cancel()
+        // Nobody listens any more: the last speed says nothing about now (UNKNOWN = moving).
+        detector.reset()
+        _motion.value = MotionState.UNKNOWN
     }
 
     private fun markGroup(group: Group, status: FieldStatus) {
@@ -210,6 +222,7 @@ class CarDataRepository(
     private fun updateMotion(fromSample: Boolean) {
         val now = SystemClock.elapsedRealtime()
         _motion.value = if (fromSample) detector.onSpeed(_snapshot.value.rawSpeedMps, now) else detector.evaluate(now)
+        _speedDelivery.value = detector.delivery
         motionTimer?.cancel()
         val deadline = detector.nextDeadline() ?: return
         motionTimer = scope.launch {

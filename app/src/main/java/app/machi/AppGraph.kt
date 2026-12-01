@@ -17,6 +17,9 @@ import app.machi.data.weather.WeatherHistoryRepository
 import app.machi.data.weather.WeatherRepository
 import app.machi.data.weatherDataStore
 import app.machi.debug.DebugLab
+import app.machi.render.LiveRegistry
+import app.machi.render.ThermalLog
+import app.machi.render.ThermalMonitor
 import app.machi.scene.SceneFrame
 import app.machi.scene.sceneFlow
 import app.machi.settings.DebugOverridesRepository
@@ -31,6 +34,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import java.io.File
 
 /**
  * Application-level objects shared by Android Auto and the phone app. Things that need a
@@ -73,6 +77,21 @@ class AppGraph(context: Context) {
         weather = weather.state,
         thresholds = city.map { it.sceneConfig.thresholds },
         scope = scope,
+    )
+
+    /** Live modes of the Android Auto surface and the phone preview (M5). */
+    val live = LiveRegistry()
+
+    /**
+     * Heat, headroom and battery → quality level, shared by Android Auto and the phone; runs while
+     * a scene is visible. The heat log (one line a minute) exists in debug builds only.
+     */
+    val thermal = ThermalMonitor(
+        context = app,
+        scope = scope,
+        overrides = debug.overrides,
+        live = live,
+        log = if (BuildConfig.DEBUG) ThermalLog(File(app.filesDir, ThermalLog.FILE_NAME)) else null,
     )
 
     /** Debug overrides with their own weather history and "run all states" (idle in release). */

@@ -196,3 +196,32 @@ object LightingMixer {
 
     private val Boolean.weight: Float get() = if (this) 1f else 0f
 }
+
+/**
+ * The lighting shown [t] of the way from this one to [to] (parked transitions, M5). Continuous
+ * parameters are linear, angles take the short way round; the IBL set, ColorGrading and shadows
+ * switch in the middle, like inside a preset blend (their intensities are matched there).
+ */
+fun Lighting.lerpTo(to: Lighting, t: Float): Lighting {
+    if (t <= 0f) return this
+    if (t >= 1f) return to
+    val td = t.toDouble()
+    val late = t >= 0.5f
+    return Lighting(
+        blend = if (late) to.blend else blend,
+        sunAzimuthDeg = LightingMixer.lerpAngle(sunAzimuthDeg, to.sunAzimuthDeg, td),
+        sunElevationDeg = LightingMixer.lerp(sunElevationDeg, to.sunElevationDeg, td),
+        sunColor = sunColor.lerp(to.sunColor, t),
+        sunLux = LightingMixer.lerp(sunLux, to.sunLux, td),
+        ibl = if (late) to.ibl else ibl,
+        iblIntensity = LightingMixer.lerp(iblIntensity, to.iblIntensity, td),
+        background = background.lerp(to.background, t),
+        ev100 = LightingMixer.lerp(ev100, to.ev100, td),
+        emissive = LightingMixer.lerp(emissive, to.emissive, t),
+        bloom = LightingMixer.lerp(bloom, to.bloom, t),
+        shadows = if (late) to.shadows else shadows,
+        grading = if (late) to.grading else grading,
+        fogDensity = LightingMixer.lerp(fogDensity, to.fogDensity, td),
+        fogMaxOpacity = LightingMixer.lerp(fogMaxOpacity, to.fogMaxOpacity, t),
+    )
+}

@@ -1,0 +1,62 @@
+// Machi · foliage (M5). Replaces gltfio's material on M_Foliage* (sakura included).
+//
+// Same parameters as gltfio's ubershader where it matters, so the M4 tint code keeps working:
+// `baseColorFactor` carries the season, sakura and frost tint (the leaves are light grey),
+// `roughnessFactor`, `metallicFactor`; vertex colours (baked AO in COLOR_0) multiply in when
+// `vertexColor` is 1.
+//
+// Sway: only while the app animates (`sway` 0..1, eased in over 3 s by the app); at 0 the
+// crowns are exactly at rest, so static frames look as before. The offset grows with the
+// height above the ground (scene origin is at ground level), the phase runs across the block
+// like a gust, and the frequencies are whole cycles per WRAP so the wrapped clock never jumps.
+// Compile with tools/filament/build_materials.sh (matc 1.81.0, the library's version).
+
+material {
+    name : machi_foliage,
+    shadingModel : lit,
+    requires : [ color ],
+    parameters : [
+        { type : float4, name : baseColorFactor },
+        { type : float, name : roughnessFactor },
+        { type : float, name : metallicFactor },
+        // 1 when the primitive has COLOR_0, otherwise 0.
+        { type : float, name : vertexColor },
+        // 0 = at rest (static frames), 1 = full sway.
+        { type : float, name : sway },
+        // Largest offset of the crown tops, metres.
+        { type : float, name : swayMeters },
+        // Animation clock, seconds in [0, WRAP).
+        { type : float, name : time }
+    ],
+    variantFilter : [ skinning, vsm, ssr, stereo ]
+}
+
+vertex {
+    #define WRAP 480.0
+    #define TAU 6.2831853
+
+    void materialVertex(inout MaterialVertexInputs material) {
+        float amp = materialParams.sway * materialParams.swayMeters;
+        if (amp > 0.0) {
+            vec3 p = (getUserWorldFromWorldMatrix() * material.worldPosition).xyz;
+            // Crowns start ~2 m above the ground; the tops of tall trees move the most.
+            float h = clamp((p.y - 1.5) / 6.0, 0.0, 1.0);
+            float t = materialParams.time / WRAP;
+            float phase = dot(p.xz, vec2(0.045, 0.031));
+            float gust = sin(TAU * (t * 137.0 + phase));
+            float flutter = sin(TAU * (t * 331.0 + phase * 2.7 + p.y * 0.2));
+            vec2 offset = vec2(0.8, 0.6) * (gust * 0.85 + flutter * 0.15) * h * amp;
+            material.worldPosition.xz += offset;
+        }
+    }
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec4 colour = materialParams.baseColorFactor * mix(vec4(1.0), getColor(), materialParams.vertexColor);
+        material.baseColor = colour;
+        material.roughness = materialParams.roughnessFactor;
+        material.metallic = materialParams.metallicFactor;
+    }
+}

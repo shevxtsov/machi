@@ -6,7 +6,7 @@ enum class SnowLevel { NONE, LIGHT, HEAVY }
 /** Filament fog: none, a light haze (overcast) or real fog (WMO 45/48). */
 enum class FogLevel { NONE, HAZE, FOG }
 
-/** What falls from the sky (particles come in M5; M4 only reports it). */
+/** What falls from the sky (particles while parked, M5). */
 enum class Precip { NONE, RAIN, SNOW }
 
 /**
@@ -48,3 +48,19 @@ data class SceneState(
 
 /** One static frame: the abstract state and the lighting derived from it and the presets. */
 data class SceneFrame(val state: SceneState, val lighting: Lighting)
+
+/**
+ * What counts as "the weather changed" for the live mode: a change ends the 10-minute pause.
+ * Small drifts (cloud cover by a few per cent, the time of day) do not count.
+ */
+data class WeatherKey(
+    val precipitation: Precip,
+    val snow: SnowLevel,
+    val fog: FogLevel,
+    val storm: Boolean,
+    val wet: Boolean,
+    val icing: Boolean,
+)
+
+val SceneState.weatherKey: WeatherKey
+    get() = WeatherKey(precipitation, snow, fog, storm, wetness > 0.5f, icing)

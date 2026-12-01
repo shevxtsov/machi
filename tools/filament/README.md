@@ -13,7 +13,28 @@ mkdir -p "<repo>/tools/filament/1.81.0/bin" && cp filament/bin/cmgen filament/bi
 ```
 
 - `cmgen` — наборы IBL из HDRI (M3).
-- `matc` — свои материалы (M5: осадки и листва).
+- `matc` — свои материалы (M5: осадки, листва, снег).
+
+## Свои материалы (M5)
+
+Исходники — `tools/filament/materials/*.mat`, собранные `.filamat` лежат в
+`app/src/main/assets/materials/` и коммитятся (сам `matc` в git не попадает). После правки `.mat`:
+
+```bash
+tools/filament/build_materials.sh      # matc той же версии, что filament в libs.versions.toml
+```
+
+Скрипт берёт версию из `gradle/libs.versions.toml`, ищет `tools/filament/<версия>/bin/matc` и собирает
+мобильные шейдеры для OpenGL ES (`--platform mobile --api opengl`).
+
+| Материал | Где | Что делает |
+| --- | --- | --- |
+| `precipitation` | один меш из 800 квадратов внутри `FX_PRECIP_VOLUME` | дождь и снег; падение считается в вершинном шейдере по времени, один вызов отрисовки; unlit, прозрачный |
+| `foliage` | вместо материала gltfio на `M_Foliage*` | тот же `baseColorFactor` (сезон, сакура, иней), плюс лёгкое покачивание (`sway` 0 в статике) |
+| `snow` | вместо материала gltfio на `M_Snow` | тот же вид; `coverage` 0 → 1 — снег ложится пятнами за 3 с на стоянке |
+
+Если `.filamat` не загрузится (например, собран другой версией `matc`), сцена работает со стандартными
+материалами gltfio: без частиц, без покачивания, снег появляется сразу.
 
 ## IBL (M3)
 

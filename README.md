@@ -15,7 +15,7 @@
 | M2 · Данные машины и погода | код готов, тесты зелёные, погода и кэш проверены на эмуляторе; ждёт проверки в DHU |
 | M3 · Сцена Осаки | код готов, тесты зелёные, превью и пять фаз суток проверены на эмуляторе; ждёт проверки в DHU |
 | M4 · Погода меняет сцену | код готов, 161 тест зелёный, все строки «Погода → сцена» проверены в превью на эмуляторе; ждёт проверки в DHU |
-| M5 · Живой режим на стоянке | — |
+| M5 · Живой режим на стоянке | код готов, 214 тестов зелёные; на эмуляторе через отладку проверены 30/20 fps, выход в статику, нагрев, настройка, 10-минутная пауза, дождь, снег, листва; ждёт проверки в DHU и теста на прогрев на телефоне |
 | M6 · Несколько городов | — |
 
 ## Стек
@@ -80,6 +80,39 @@ tools/dhu/run_dhu.sh 1280x720     # также 800x480, 1920x1080, wide
 3. `day` / `night` в консоли DHU вместе со снегом, дождём и туманом: фон и туман одного цвета.
 4. Каждая смена состояния — ровно один кадр (`SceneRenderer: frame #…`), в простое — ни одного.
 
+Что проверить на M5 (живой режим на стоянке):
+
+1. Настройки → Диагностика, строка «Состояние»: движение, как хост шлёт скорость («при изменении» /
+   «поток»), почему анимации нет («едем», «нет данных о скорости», «выключена в настройках»,
+   «телефон нагрелся», …) и уровень нагрева. В строке «Скорость» — возраст значения `raw`.
+2. `speed 0` → через 5 с анимация: идёт дождь или снег (если в погоде осадки), качаются деревья. В logcat
+   раз в секунду: `SceneRenderer: animated: 30.0 fps (target 30), CPU avg … ms`.
+3. `speed 10` → в тот же момент статика: `SceneRenderer: live: ON_DEMAND (MOVING)` и ровно один `frame #…`,
+   дальше ни одного кадра.
+4. Без данных о скорости (DHU без `speed = true` в `[sensors]`, или до первой команды `speed`) анимации нет:
+   «нет данных о скорости».
+5. Переопределения на телефоне (вкладка «Отладка» → «Движение», «Нагрев») действуют и в DHU:
+   `WARM` → 20 fps, `HOT` и `BATTERY` → только статика.
+6. Через 10 минут анимации — пауза («10 минут анимации — пауза…»); `speed 10`, затем `speed 0` — снова
+   анимация через 5 с. Смена погоды тоже снимает паузу.
+
+**Тест на прогрев (на телефоне, 30 минут).** Телефон на зарядке, DHU или машина на стоянке
+(`speed 0`), открыт экран Machi с анимацией. В начале и в конце:
+
+```bash
+adb shell dumpsys thermalservice | grep -iE "status|temperature"
+adb shell dumpsys battery | grep temperature      # десятые доли °C
+```
+
+Пройден, если за 30 минут тепловой статус не выше `LIGHT` (1), а батарея нагрелась не больше чем на 5 °C.
+Ход теста виден в debug-сборке на телефоне: вкладка «Диагностика» → «Лог нагрева» — раз в минуту
+статус, запас (headroom), температура батареи, уровень и режим кадров (`car=ANIMATED/30`). Файл —
+`/data/data/app.machi.debug/files/thermal_log.txt`
+(`adb exec-out run-as app.machi.debug cat files/thermal_log.txt`).
+
+Время кадра для приёмки (GPU ≤ 12 мс, CPU ≤ 4 мс) меряется на телефоне Android GPU Inspector или Perfetto;
+CPU-время кадра видно и в logcat (`animated: … CPU avg/max`) и в оверлее «FPS и время кадра».
+
 ## Сцена и города
 
 Город — папка `app/src/main/assets/cities/<id>/` с `city.json`, `scene.glb`, `preview.png`,
@@ -110,6 +143,30 @@ tools/dhu/run_dhu.sh 1280x720     # также 800x480, 1920x1080, wide
 снегопада (около нуля не мигает), «мокро» держится 30 мин после дождя. История хранится в
 DataStore и переживает перезапуск; отладка ведёт свою, отдельную историю.
 
+### Живой режим на стоянке (M5)
+
+`MotionDetector` → `AnimationPolicy` → `FrameScheduler` (всё чистое, с unit-тестами), `ThermalGovernor` —
+уровень нагрева, `LiveMode` — связка этих частей для одной поверхности (машина или превью телефона).
+
+- **Когда анимация:** `STOPPED` (5 с ниже 1 км/ч) + настройка «Анимация на стоянке» + нагрев `NORMAL`
+  (30 fps) или `WARM` (20 fps) + экран виден. `MOVING` и `UNKNOWN` — статика в том же вызове слушателя
+  скорости. Через 10 минут анимации — пауза до следующей остановки или смены погоды. На телефоне своей
+  скорости нет (`UNKNOWN`), поэтому превью анимируется только с переопределением движения в отладке.
+- **Кадры:** `FrameScheduler` в `ANIMATED` рисует по сетке 30 fps на `Choreographer` (каждый второй vsync
+  при 60 Гц, третий при 20 fps; 90/120 Гц — тоже не больше 30). `ON_DEMAND` как раньше: в простое 0 кадров.
+- **На стоянке всё плавно за 3 с:** свет, материалы, снег (ложится и тает пятнами), частицы появляются и
+  гаснут, деревья начинают качаться, DOF уходит. В движении и в статике — сразу.
+- **Постобработка анимации:** DOF выключен, bloom ночью в уменьшенном разрешении, dynamic resolution
+  0,6–1,0; при `WARM` — FXAA вместо MSAA, без bloom, 0,5–0,8; при `HOT` статичные кадры в 0,75.
+- **`ThermalGovernor`:** `PowerManager.currentThermalStatus` и слушатель, `getThermalHeadroom(10)` раз в 10 с
+  (API 30+), `ACTION_BATTERY_CHANGED`. Повышение уровня сразу, понижение — после 2 минут спокойного статуса.
+- **Материалы `matc`:** осадки (800 квадратов в `FX_PRECIP_VOLUME`, один вызов отрисовки), листва с
+  покачиванием, снег с покрытием — `tools/filament/README.md`.
+- Скорость у хоста, который шлёт её только при изменении, — `OPEN_QUESTIONS.md` №46.
+
+На эмуляторе с `-gpu swiftshader_indirect` (программный GPU, 1 ядро) анимация идёт 10–24 fps — упирается
+эмулятор. Для проверки каденции запускать с GPU компьютера: `-gpu host -cores 4` — там ровно 30 fps.
+
 ### Тестовый квартал
 
 Пока нет настоящей модели, сцены собираются скриптом из простых блоков с теми же именами
@@ -126,7 +183,8 @@ python3 tools/scene/make_test_scene.py cube /tmp/test_cube.glb     # сцена 
 45 тыс. треугольников (снег — 3,2 тыс.), 64 отрисовки, 15 материалов, 4,1 МБ; AO запечён в цвета вершин.
 Снег: `SNOW_ROOF_*` на всех крышах; `SNOW_GROUND_*` — белый покров дворов, тротуаров и площади,
 валы вдоль бордюров и пятна (так «снег везде» читается с высоты камеры). Коробка
-`FX_PRECIP_VOLUME` (осадки, M5) в сцену не добавляется.
+`FX_PRECIP_VOLUME` — пустой узел (единичный куб, растянутый на объём 200 × 64 × 188 м над кварталом):
+сам не рисуется, по нему ставятся частицы дождя и снега (M5).
 
 ### Скрипты Blender
 
@@ -153,20 +211,23 @@ Poly Haven (CC0). Как скачать утилиты и пересобрать
 app/src/main/java/app/machi/
   car/            MachiCarAppService, MachiSession, MainScreen, PermissionScreen,
                   SettingsScreen, DiagnosticsScreen, CardsTemplateBuilder, CardFormatter,
-                  Cards (набор карточек, троттлинг), CarSurfaceHost
+                  Cards (набор карточек, троттлинг), CarSurfaceHost, DiagnosticsText
   city/           CityRegistry (assets/cities/*/city.json), CityManifest, City
-  data/car/       CarDataRepository, CarSnapshot, MotionDetector
+  data/car/       CarDataRepository, CarSnapshot, MotionDetector (+ SpeedDelivery)
   data/weather/   WeatherRepository, OpenMeteoApi, WeatherCache, WeatherSchedule, WmoCode,
                   WeatherHistoryRepository (история погоды для сцены, DataStore)
   data/location/  LocationProvider, weatherLocations
-  data/diagnostics/ DiagnosticsStore, thermal status
+  data/diagnostics/ DiagnosticsStore
   scene/          SceneState, SceneStateMapper, WeatherMemory + WeatherHistory (снег, «мокро»),
                   SeasonPalette, SceneConfig (пороги, листва, туман), DayPhase, TimeOfDay,
                   Lighting + LightingMixer (пресеты + погода), sceneFlow (когда пересчитывать)
   settings/       SettingsRepository, DebugOverrides (DataStore)
   debug/          DebugLab (переопределения → своя погода и история, часы отладки, прогон),
                   DebugScenarios (строки таблицы «Погода → сцена»), DebugWeather
-  render/         SceneRenderer (Filament, снег, туман), CameraRig, FrameScheduler, IblLibrary,
+  render/         SceneRenderer (Filament, снег, туман, живой режим), CameraRig, FrameScheduler
+                  (ON_DEMAND / ANIMATED), AnimationPolicy, LiveMode + LiveRegistry, ThermalGovernor +
+                  ThermalMonitor + ThermalLog, RenderQuality, Transitions (рампы, частицы), PrecipMesh,
+                  LiveEffects (свои материалы, слой осадков, листва, снег), IblLibrary,
                   MaterialController + MaterialLook, GlbMaterials, AgxInverse, Colors, ThermalLevel
   phone/          MainActivity, PreviewScreen, DebugScreen (только debug), ScenePreview,
                   SceneStateText, SettingsScreen, DiagnosticsScreen, AboutScreen (Compose)
@@ -174,10 +235,12 @@ app/src/main/assets/cities/
   _shared/ibl/    day_clear_ibl.ktx, day_overcast_ibl.ktx, night_ibl.ktx, LICENSES.md
   _template/      шаблон папки города
   osaka/          city.json, scene.glb, preview.png, LICENSES.md
+app/src/main/assets/materials/  foliage, precipitation, snow (.filamat, собраны matc 1.81.0)
 tools/
   scene/          генератор тестовых .glb
   blender/        snow_caps.py, validate_scene.py
-  filament/       README (утилиты 1.81.0 скачиваются в 1.81.0/bin, не в git)
+  filament/       README (утилиты 1.81.0 скачиваются в 1.81.0/bin, не в git), materials/*.mat,
+                  build_materials.sh
   dhu/            конфиги DHU и скрипт запуска
 ```
 

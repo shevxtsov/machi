@@ -28,6 +28,8 @@ data class GlbMaterialTable(
     val materials: Map<String, GltfMaterialInfo>,
     /** Node name → material name of each primitive of its mesh (null when a primitive has none). */
     val nodeMaterials: Map<String, List<String?>>,
+    /** Node name → whether each primitive of its mesh has vertex colours (COLOR_0). */
+    val nodeVertexColors: Map<String, List<Boolean>> = emptyMap(),
 )
 
 /**
@@ -62,18 +64,26 @@ object GlbMaterials {
                 emissiveStrength = strength,
             )
         }
-        val meshes = (root["meshes"] as? JsonArray).orEmpty().map { mesh ->
-            (mesh.jsonObject["primitives"] as? JsonArray).orEmpty().map { prim ->
-                prim.jsonObject["material"]?.jsonPrimitive?.int?.let { materials.getOrNull(it)?.name }
-            }
+        val primitives = (root["meshes"] as? JsonArray).orEmpty().map { mesh ->
+            (mesh.jsonObject["primitives"] as? JsonArray).orEmpty().map { it.jsonObject }
         }
-        val nodeMaterials = (root["nodes"] as? JsonArray).orEmpty().mapNotNull { el ->
+        val meshes = primitives.map { prims ->
+            prims.map { prim -> prim["material"]?.jsonPrimitive?.int?.let { materials.getOrNull(it)?.name } }
+        }
+        val colors = primitives.map { prims ->
+            prims.map { prim -> (prim["attributes"] as? JsonObject)?.containsKey("COLOR_0") == true }
+        }
+        val nodeMeshes = (root["nodes"] as? JsonArray).orEmpty().mapNotNull { el ->
             val node = el.jsonObject
             val name = node["name"]?.jsonPrimitive?.content ?: return@mapNotNull null
             val mesh = node["mesh"]?.jsonPrimitive?.int ?: return@mapNotNull null
-            meshes.getOrNull(mesh)?.let { name to it }
-        }.toMap()
-        return GlbMaterialTable(materials.associateBy { it.name }, nodeMaterials)
+            if (mesh in meshes.indices) name to mesh else null
+        }
+        return GlbMaterialTable(
+            materials = materials.associateBy { it.name },
+            nodeMaterials = nodeMeshes.associate { (name, mesh) -> name to meshes[mesh] },
+            nodeVertexColors = nodeMeshes.associate { (name, mesh) -> name to colors[mesh] },
+        )
     }
 
     private fun kotlinx.serialization.json.JsonElement.floats(): List<Float> = jsonArray.map { it.jsonPrimitive.float }
@@ -106,10 +116,13 @@ object SceneNodes {
     const val SNOW_GROUND = "SNOW_GROUND_"
     const val FX = "FX_"
 
+    /** Box for rain and snow particles (M5): a unit cube scaled to the volume's half extents. */
+    const val FX_PRECIP_VOLUME = "FX_PRECIP_VOLUME"
+
     fun isSnowRoof(nodeName: String?): Boolean = nodeName?.startsWith(SNOW_ROOF) == true
     fun isSnowGround(nodeName: String?): Boolean = nodeName?.startsWith(SNOW_GROUND) == true
     fun isSnow(nodeName: String?): Boolean = isSnowRoof(nodeName) || isSnowGround(nodeName)
 
-    /** Helper volumes (FX_PRECIP_VOLUME for the M5 precipitation): never in the scene. */
+    /** Helper volumes (FX_PRECIP_VOLUME for the precipitation): never drawn themselves. */
     fun isFx(nodeName: String?): Boolean = nodeName?.startsWith(FX) == true
 }

@@ -10,26 +10,44 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import app.machi.appGraph
 import app.machi.car.CardFormatter
+import app.machi.car.DiagnosticsText
 import app.machi.data.weather.LocationSource
 import app.machi.data.weather.WmoCode
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** What the car reported last time, the weather pipeline and the last 10 weather requests. */
+/**
+ * What the car reported last time, the live mode and heat (with the heat log in debug builds),
+ * the weather pipeline and the last 10 weather requests.
+ */
 @Composable
 fun DiagnosticsScreen() {
     val graph = LocalContext.current.appGraph
     val car by graph.diagnostics.lastCarDiagnostics.collectAsState(initial = null)
+    val liveModes by graph.live.modes.collectAsState()
+    val thermal by graph.thermal.state.collectAsState()
+    val heatLog = graph.thermal.log
+    val logVersion by (heatLog?.version ?: NO_LOG).collectAsState()
+    var logLines by remember { mutableStateOf(emptyList<String>()) }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(heatLog, logVersion) { logLines = heatLog?.tail(LOG_LINES).orEmpty() }
     val weather by graph.weather.state.collectAsState()
     val status by graph.weather.status.collectAsState()
     val log by graph.weather.log.collectAsState()
@@ -49,6 +67,36 @@ fun DiagnosticsScreen() {
             record.fields.forEach { f ->
                 Text("${f.name}: ${f.status}${f.value?.let { " = $it" } ?: ""}", style = mono)
             }
+        }
+        HorizontalDivider()
+
+        Text("Живой режим и нагрев", style = MaterialTheme.typography.titleMedium)
+        if (liveModes.isEmpty()) Text("Сцена сейчас нигде не показывается.")
+        for ((name, status) in liveModes.entries.sortedBy { it.key }) {
+            Text(
+                (if (name == LIVE_NAME) "Превью на телефоне: " else "Android Auto: ") + DiagnosticsText.live(status) +
+                    " · движение ${status.motion.name}",
+            )
+        }
+        Text(DiagnosticsText.thermal(thermal))
+        Text(
+            "Сейчас по датчикам — ${thermal.raw.name}; понижение уровня — после 2 минут спокойного статуса.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        HorizontalDivider()
+
+        Text("Лог нагрева", style = MaterialTheme.typography.titleMedium)
+        if (heatLog == null) {
+            Text("Пишется только в debug-сборке.")
+        } else {
+            Text(
+                "Раз в минуту, пока сцена видна: статус, запас (headroom), батарея, уровень, режим кадров. " +
+                    "Файл: ${heatLog.file.absolutePath}",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (logLines.isEmpty()) Text("Пока пусто.")
+            logLines.asReversed().forEach { Text(it, style = mono) }
+            OutlinedButton(onClick = { scope.launch { heatLog.clear() } }) { Text("Очистить лог") }
         }
         HorizontalDivider()
 
@@ -92,3 +140,8 @@ fun DiagnosticsScreen() {
         }
     }
 }
+
+/** The newest heat log lines shown (newest first). */
+private const val LOG_LINES = 60
+
+private val NO_LOG: StateFlow<Int> = MutableStateFlow(0)

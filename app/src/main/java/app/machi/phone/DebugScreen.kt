@@ -1,5 +1,6 @@
 package app.machi.phone
 
+import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -41,6 +42,8 @@ import app.machi.data.car.MotionState
 import app.machi.data.weather.WmoCode
 import app.machi.debug.DebugLab
 import app.machi.phone.SceneStateText.label
+import app.machi.car.DiagnosticsText
+import app.machi.render.FrameMode
 import app.machi.render.RenderStats
 import app.machi.render.SceneRenderer
 import app.machi.render.ThermalLevel
@@ -70,6 +73,9 @@ fun DebugScreen() {
     val o by graph.debug.overrides.collectAsStateWithLifecycle()
     val lab by graph.debugLab.state.collectAsStateWithLifecycle()
     val stats by (renderer?.stats ?: EMPTY_STATS).collectAsStateWithLifecycle()
+    val liveModes by graph.live.modes.collectAsStateWithLifecycle()
+    val thermal by graph.thermal.state.collectAsStateWithLifecycle()
+    val settings by graph.settings.settings.collectAsStateWithLifecycle()
     val running = lab.run != null
     val edit = graph.debug::update
 
@@ -124,11 +130,28 @@ fun DebugScreen() {
 
             HistoryRow(lab, graph.debugLab, city.sceneConfig.thresholds, !running)
 
-            Section("Движение (для M5, пока только хранится)")
+            Section("Живой режим")
+            for ((name, status) in liveModes.entries.sortedBy { it.key }) {
+                Text(
+                    (if (name == LIVE_NAME) "Превью: " else "Android Auto: ") + DiagnosticsText.live(status) +
+                        " · движение ${status.motion.name}" +
+                        (status.pauseAtMs?.let { at ->
+                            val left = ((at - SystemClock.elapsedRealtime()) / 1000).coerceAtLeast(0)
+                            " · пауза через ${left / 60}:${"%02d".format(left % 60)}"
+                        } ?: ""),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Text(DiagnosticsText.thermal(thermal), style = MaterialTheme.typography.bodySmall)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Анимация на стоянке (настройка)", Modifier.weight(1f))
+                Switch(checked = settings.animateWhenParked, onCheckedChange = graph.settings::setAnimateWhenParked)
+            }
+            Section("Движение (на телефоне скорости нет: «Авто» = UNKNOWN)")
             Chips(listOf<MotionState?>(null) + MotionState.entries, o.motion, !running, { it?.name ?: "Авто" }) { m ->
                 edit { it.copy(motion = m) }
             }
-            Section("Нагрев (для ThermalGovernor, пока только хранится)")
+            Section("Нагрев (вместо ThermalGovernor)")
             Chips(listOf<ThermalLevel?>(null) + ThermalLevel.entries, o.thermal, !running, { it?.name ?: "Авто" }) { t ->
                 edit { it.copy(thermal = t) }
             }
@@ -281,7 +304,10 @@ private fun Overlay(text: String, modifier: Modifier) {
     )
 }
 
-/** Frames in the last second and the CPU time of the last frame: idle on-demand rendering shows 0 fps. */
+/**
+ * Frames per second and CPU time per frame. Animated: the renderer's own once-a-second count
+ * (rate, average and worst CPU time); static: frames in the last second (idle shows 0 fps).
+ */
 @Composable
 private fun FpsOverlay(stats: RenderStats, modifier: Modifier) {
     var fps by remember { mutableIntStateOf(0) }
@@ -294,10 +320,13 @@ private fun FpsOverlay(stats: RenderStats, modifier: Modifier) {
             last = frames
         }
     }
-    Overlay(
-        "$fps fps · кадр ${"%.1f".format(stats.lastFrameCpuMs)} мс · всего ${stats.framesDrawn}",
-        modifier.width(260.dp),
-    )
+    val text = if (stats.mode == FrameMode.ANIMATED) {
+        "ANIMATED ${"%.1f".format(stats.fps)} fps (цель ${stats.targetFps})\n" +
+            "CPU ${"%.1f".format(stats.cpuAvgMs)} / макс ${"%.1f".format(stats.cpuMaxMs)} мс · всего ${stats.framesDrawn}"
+    } else {
+        "ON_DEMAND $fps fps · кадр ${"%.1f".format(stats.lastFrameCpuMs)} мс · всего ${stats.framesDrawn}"
+    }
+    Overlay(text, modifier.width(280.dp))
 }
 
 private val WMO_CODES = listOf(0, 2, 3, 45, 53, 57, 63, 67, 73, 86, 95)

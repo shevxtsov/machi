@@ -101,4 +101,30 @@ class SceneAssetTest {
         assertEquals(9f, m.emissiveStrength)
         assertEquals(mapOf("N" to listOf("M_Emissive_Sign_A")), t.nodeMaterials)
     }
+
+    @Test fun precipitationVolumeAndFoliageColoursForM5() {
+        // FX_PRECIP_VOLUME: a node without a mesh, a unit cube scaled to half extents over the block.
+        val json = String(bytes, 20, java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(12))
+        val root = kotlinx.serialization.json.Json.parseToJsonElement(json).jsonObject
+        val fx = root.getValue("nodes").jsonArray.map { it.jsonObject }
+            .single { it["name"]!!.jsonPrimitive.content == SceneNodes.FX_PRECIP_VOLUME }
+        assertNull(fx["mesh"])
+        val scale = fx.getValue("scale").jsonArray.map { it.jsonPrimitive.double }
+        val t = fx.getValue("translation").jsonArray.map { it.jsonPrimitive.double }
+        assertTrue("covers the block", scale[0] >= 90 && scale[2] >= 90)
+        assertTrue("from the ground up", t[1] - scale[1] <= 0.5 && t[1] + scale[1] >= 40)
+        // The foliage material multiplies vertex colours (baked AO) only where COLOR_0 exists.
+        val foliage = table.nodeMaterials.filterValues { names -> names.any { it?.startsWith("M_Foliage") == true } }
+        assertTrue(foliage.isNotEmpty())
+        for (node in foliage.keys) assertEquals(node, listOf(true), table.nodeVertexColors[node])
+    }
+
+    @Test fun vertexColoursPerPrimitive() {
+        val t = GlbMaterials.parseJson(
+            """{"materials":[{"name":"M_Foliage_A"}],
+            "meshes":[{"primitives":[{"material":0,"attributes":{"POSITION":0,"COLOR_0":1}},{"material":0,"attributes":{"POSITION":0}}]}],
+            "nodes":[{"name":"N","mesh":0}]}""",
+        )
+        assertEquals(mapOf("N" to listOf(true, false)), t.nodeVertexColors)
+    }
 }

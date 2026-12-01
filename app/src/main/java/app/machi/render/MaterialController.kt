@@ -19,6 +19,8 @@ class MaterialController(engine: Engine, asset: FilamentAsset, table: GlbMateria
 
     private class Entry(val instance: MaterialInstance, val info: GltfMaterialInfo) {
         var applied: MaterialLook.Values? = null
+        var from: MaterialLook.Values? = null
+        var target: MaterialLook.Values? = null
     }
 
     private val groups: Map<MaterialGroup, List<Entry>>
@@ -45,11 +47,33 @@ class MaterialController(engine: Engine, asset: FilamentAsset, table: GlbMateria
 
     fun count(group: MaterialGroup): Int = groups[group]?.size ?: 0
 
-    /** Foliage tint, wet surfaces, icing, water ripples. Unchanged values are not pushed again. */
+    /** Foliage tint, wet surfaces, icing, water ripples — at once (static frames). */
     fun apply(state: SceneState) {
+        beginTransition(state)
+        step(1f)
+    }
+
+    /**
+     * New target values; [step] then moves every material from what it shows now towards them
+     * (parked transitions, M5). Always computed from the values in the file, never accumulated.
+     */
+    fun beginTransition(state: SceneState) {
         for ((group, entries) in groups) {
             for (e in entries) {
                 val v = MaterialLook.values(group, e.info, state) ?: continue
+                e.target = v
+                e.from = e.applied ?: v
+            }
+        }
+    }
+
+    /** [t] 0..1 of the way from the shown values to the target. Unchanged values are not pushed again. */
+    fun step(t: Float) {
+        for (entries in groups.values) {
+            for (e in entries) {
+                val target = e.target ?: continue
+                val from = e.from ?: target
+                val v = if (t >= 1f || from == target) target else MaterialLook.lerp(from, target, t)
                 if (v == e.applied) continue
                 e.applied = v
                 val m = e.instance.material

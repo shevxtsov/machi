@@ -44,6 +44,12 @@ object MaterialLook {
         MaterialGroup.EMISSIVE, MaterialGroup.SNOW -> null
     }
 
+    /** [t] of the way from [a] to [b] (parked transitions). */
+    fun lerp(a: Values, b: Values, t: Float): Values = Values(
+        a.baseColor.indices.map { i -> lerp(a.baseColor[i], b.baseColor.getOrElse(i) { a.baseColor[i] }, t) },
+        lerp(a.roughness, b.roughness, t),
+    )
+
     fun wetRoughness(original: Float, wetness: Float): Float {
         val w = wetness.coerceIn(0f, 1f)
         if (w == 0f) return original

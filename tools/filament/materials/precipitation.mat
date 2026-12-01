@@ -1,0 +1,95 @@
+// Machi · precipitation (M5). One mesh of a few hundred quads inside FX_PRECIP_VOLUME, one draw call.
+//
+// The renderable's transform maps the unit cube [-1, 1]^3 onto FX_PRECIP_VOLUME. Each quad is
+// one drop or flake: POSITION.xz is its place in the box, UV0 its corner (±1, ±1), CUSTOM0 =
+// (rain cycles, snow cycles, phase, random). The fall is computed here from `time` alone:
+// height = fract(time / WRAP * cycles + phase). The cycle counts are whole numbers, so when
+// the app wraps `time` at WRAP seconds nothing jumps. Quads face the camera: rain streaks
+// stay vertical, snow flakes are round billboards that drift sideways.
+//
+// Unlit, premultiplied alpha, no depth writes. Drops fade in at the top and out at the
+// bottom of the box, and `intensity` fades the whole layer: nothing ever pops or flashes.
+// Compile with tools/filament/build_materials.sh (matc 1.81.0, the library's version).
+
+material {
+    name : machi_precipitation,
+    shadingModel : unlit,
+    blending : transparent,
+    transparency : default,
+    depthWrite : false,
+    culling : none,
+    requires : [ uv0, custom0 ],
+    // UV0 carries the quad corner (±1, ±1), not a texture coordinate: keep it as is.
+    flipUV : false,
+    parameters : [
+        // Animation clock, seconds in [0, WRAP); wrapped by the app.
+        { type : float, name : time },
+        // 0..1: fades the whole layer in and out (3 s on the app side).
+        { type : float, name : intensity },
+        // 0 = rain, 1 = snow.
+        { type : float, name : kind },
+        // Share of the drops that are shown, 0..1.
+        { type : float, name : density },
+        // Colours, linear and pre-exposed like the flat Skybox colour.
+        { type : float3, name : rainColor },
+        { type : float3, name : snowColor },
+        // Rain streak width and length, metres.
+        { type : float2, name : rainSize },
+        // Snow flake diameter and sideways drift, metres.
+        { type : float2, name : snowSize }
+    ],
+    variables : [ quad ],
+    variantFilter : [ skinning, shadowReceiver, vsm, ssr, stereo ]
+}
+
+vertex {
+    #define WRAP 480.0
+    #define TAU 6.2831853
+
+    void materialVertex(inout MaterialVertexInputs material) {
+        vec4 c = getCustom0();
+        vec2 corner = material.uv0;
+        float snow = step(0.5, materialParams.kind);
+        float cycles = mix(c.x, c.y, snow);
+        float t = materialParams.time / WRAP;
+        // 0 at the top of the box, 1 at the bottom.
+        float h = fract(t * cycles + c.z);
+
+        vec3 local = getPosition().xyz;
+        local.y = 1.0 - 2.0 * h;
+        vec4 centre = getWorldFromModelMatrix() * vec4(local, 1.0);
+
+        mat4 worldFromView = getWorldFromViewMatrix();
+        vec3 right = normalize(worldFromView[0].xyz);
+        vec3 up = mix(vec3(0.0, 1.0, 0.0), normalize(worldFromView[1].xyz), snow);
+
+        // Flakes drift sideways; whole cycles per WRAP again.
+        float driftCycles = 40.0 + floor(c.w * 40.0);
+        float drift = sin(TAU * (t * driftCycles + c.z * 3.0)) * materialParams.snowSize.y * snow;
+
+        vec2 size = mix(materialParams.rainSize * (0.8 + 0.4 * c.w),
+                        vec2(materialParams.snowSize.x * (0.7 + 0.6 * c.w)), snow);
+        centre.xyz += right * (drift + corner.x * size.x * 0.5) + up * (corner.y * size.y * 0.5);
+        material.worldPosition = centre;
+
+        float edges = smoothstep(0.0, 0.08, h) * (1.0 - smoothstep(0.86, 1.0, h));
+        float shown = 1.0 - step(materialParams.density, fract(c.z * 7.31 + c.w * 3.17));
+        material.quad = vec4(corner, edges * shown * materialParams.intensity, snow);
+    }
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec2 q = variable_quad.xy;
+        float fade = variable_quad.z;
+        float snow = variable_quad.w;
+        // Rain: soft across the streak, the head (bottom) denser than the tail.
+        float rain = (1.0 - q.x * q.x) * (1.0 - smoothstep(-0.7, 1.0, q.y));
+        // Snow: a soft round flake.
+        float flake = 1.0 - smoothstep(0.25, 1.0, length(q));
+        float alpha = mix(rain * 0.6, flake * 0.9, snow) * fade;
+        vec3 colour = mix(materialParams.rainColor, materialParams.snowColor, snow);
+        material.baseColor = vec4(colour * alpha, alpha);
+    }
+}

@@ -71,7 +71,8 @@ fun SettingsScreen() {
             Switch(checked = settings.animateWhenParked, onCheckedChange = graph.settings::setAnimateWhenParked)
         }
         Text(
-            "Живой режим появится на этапе M5. В движении сцена всегда статична.",
+            "Через 5 с стоянки идут дождь и снег, качаются деревья (30 fps). В движении, без данных " +
+                "о скорости, при нагреве или после 10 минут анимации сцена статична.",
             style = MaterialTheme.typography.bodySmall,
         )
     }

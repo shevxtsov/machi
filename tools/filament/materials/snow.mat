@@ -1,0 +1,61 @@
+// Machi · snow layers (M5). Replaces gltfio's material on M_Snow (SNOW_ROOF_*, SNOW_GROUND_*).
+//
+// Looks exactly like the glTF material at `coverage` 1 (same baseColorFactor, roughness,
+// metallic, vertex colours). While parked, a layer that appears or melts moves `coverage`
+// 0 → 1 (or back) over 3 s: snow settles in patches that grow and merge — a value noise over
+// the ground plane decides which spots are covered first. Masked blending, so the depth and
+// shadow passes follow the same patches. Nothing moves, so there is no z-fighting and nothing
+// flickers. Compile with tools/filament/build_materials.sh (matc 1.81.0, the library's version).
+
+material {
+    name : machi_snow,
+    shadingModel : lit,
+    blending : masked,
+    maskThreshold : 0.5,
+    requires : [ color ],
+    parameters : [
+        { type : float4, name : baseColorFactor },
+        { type : float, name : roughnessFactor },
+        { type : float, name : metallicFactor },
+        // 1 when the primitive has COLOR_0, otherwise 0.
+        { type : float, name : vertexColor },
+        // 0 = no snow, 1 = the whole layer.
+        { type : float, name : coverage }
+    ],
+    variantFilter : [ skinning, vsm, ssr, stereo ]
+}
+
+fragment {
+    float hash12(vec2 p) {
+        vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+        p3 += dot(p3, p3.yzx + 33.33);
+        return fract((p3.x + p3.y) * p3.z);
+    }
+
+    float valueNoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        vec2 u = f * f * (3.0 - 2.0 * f);
+        float a = hash12(i);
+        float b = hash12(i + vec2(1.0, 0.0));
+        float c = hash12(i + vec2(0.0, 1.0));
+        float d = hash12(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+    }
+
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec4 colour = materialParams.baseColorFactor * mix(vec4(1.0), getColor(), materialParams.vertexColor);
+        float covered = 1.0;
+        if (materialParams.coverage < 1.0) {
+            vec2 p = getUserWorldPosition().xz;
+            // Patches of a few metres with finer edges; 0..1, spread out to use the whole range.
+            float n = valueNoise(p * 0.22) * 0.7 + valueNoise(p * 0.9) * 0.3;
+            n = clamp((n - 0.2) / 0.6, 0.0, 1.0);
+            covered = step(n, materialParams.coverage * 1.02 - 0.01);
+        }
+        material.baseColor = vec4(colour.rgb, covered);
+        material.roughness = materialParams.roughnessFactor;
+        material.metallic = materialParams.metallicFactor;
+    }
+}

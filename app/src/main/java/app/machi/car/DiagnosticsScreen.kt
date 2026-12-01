@@ -19,6 +19,7 @@ import app.machi.data.car.CarDataSource
 import app.machi.data.car.CarField
 import app.machi.data.car.CarSnapshot
 import app.machi.data.car.MotionState
+import app.machi.data.car.SpeedDelivery
 import app.machi.data.car.bindTo
 import app.machi.data.weather.LocationSource
 import app.machi.data.weather.WeatherState
@@ -45,6 +46,8 @@ class DiagnosticsScreen(
     private val weatherStatus: StateFlow<WeatherStatus>,
     private val carApiLevel: () -> Int,
     private val thermalStatus: () -> String,
+    /** Live mode (M5): animated or why not. */
+    private val liveStatus: () -> String = { "—" },
 ) : Screen(carContext) {
 
     data class Line(val titleRes: Int, val text1: String, val text2: String?)
@@ -65,7 +68,7 @@ class DiagnosticsScreen(
                 }
                 job = lifecycleScope.launch {
                     combine(carData.snapshot, carData.motion, weather, weatherStatus, seconds) { s, m, w, ws, _ ->
-                        lines(s, m, w, ws)
+                        lines(s, m, carData.speedDelivery.value, w, ws)
                     }.collect { refresher.submit(it) }
                 }
             }
@@ -77,7 +80,13 @@ class DiagnosticsScreen(
         })
     }
 
-    private fun lines(s: CarSnapshot, motion: MotionState, w: WeatherState?, ws: WeatherStatus): List<Line> {
+    private fun lines(
+        s: CarSnapshot,
+        motion: MotionState,
+        delivery: SpeedDelivery,
+        w: WeatherState?,
+        ws: WeatherStatus,
+    ): List<Line> {
         val now = SystemClock.elapsedRealtime()
         val nowWall = System.currentTimeMillis()
         val unit = when (s.speedDisplayUnit.valid) {
@@ -122,7 +131,11 @@ class DiagnosticsScreen(
                 null,
             ),
             Line(R.string.diag_car, model, "Car API ${carApiLevel()}"),
-            Line(R.string.diag_state, "движение: ${motion.name}", "нагрев: ${thermalStatus()}"),
+            Line(
+                R.string.diag_state,
+                "движение: ${motion.name} · ${DiagnosticsText.delivery(delivery)}",
+                "${liveStatus()} · ${thermalStatus()}",
+            ),
             Line(R.string.diag_weather, weatherLine1, weatherLine2),
         )
     }

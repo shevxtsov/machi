@@ -12,7 +12,7 @@ import app.machi.scene.Lighting
 import app.machi.scene.LightingMixer
 import app.machi.scene.SceneFrame
 import app.machi.scene.SceneState
-import app.machi.scene.SnowLevel
+import app.machi.scene.lerpTo
 import com.google.android.filament.Box
 import com.google.android.filament.Camera
 import com.google.android.filament.ColorGrading
@@ -20,6 +20,7 @@ import com.google.android.filament.Engine
 import com.google.android.filament.EntityManager
 import com.google.android.filament.IndirectLight
 import com.google.android.filament.LightManager
+import com.google.android.filament.Renderer
 import com.google.android.filament.Skybox
 import com.google.android.filament.SwapChain
 import com.google.android.filament.ToneMapper
@@ -42,10 +43,12 @@ import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.EnumMap
+import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -58,8 +61,16 @@ data class RenderStats(
     val loading: Boolean = false,
     val viewportWidth: Int = 0,
     val viewportHeight: Int = 0,
-    /** CPU time of the last frame (beginFrame → endFrame), ms. */
+    /** CPU time of the last frame (scene update + beginFrame → endFrame), ms. */
     val lastFrameCpuMs: Float = 0f,
+    val mode: FrameMode = FrameMode.ON_DEMAND,
+    /** Target rate while animated. */
+    val targetFps: Int = 0,
+    /** Measured rate over the last second while animated (published once a second). */
+    val fps: Float = 0f,
+    /** CPU time per frame over the last second while animated: average and worst, ms. */
+    val cpuAvgMs: Float = 0f,
+    val cpuMaxMs: Float = 0f,
 )
 
 /**
@@ -68,13 +79,22 @@ data class RenderStats(
  * All methods must be called on the main thread: the car host delivers SurfaceCallback there,
  * and Choreographer frames arrive there too. File IO happens on Dispatchers.IO.
  *
- * Static frames only (ON_DEMAND): a frame is drawn when something changes — surface, stable
- * area, scene state (weather, time of day), end of loading. Weather changes the scene only
- * through material parameters, light, fog and by adding or removing the ready snow layers
- * (SNOW_ROOF_*, SNOW_GROUND_*); geometry is never replaced. Post-processing follows the spec's table for static frames:
- * MSAA ×4, depth of field ("miniature" look, focused on the block centre), bloom only at
- * night (strength 0.15), AgX with a ColorGrading per preset, no SSAO/SSR, one shadow cascade
- * 1024² with PCF. Night lights are emissive materials, no point lights.
+ * Two frame modes ([setLive]):
+ * - ON_DEMAND (default, always while driving): a frame is drawn only when something changes —
+ *   surface, stable area, scene state (weather, time of day), end of loading — and every change
+ *   applies at once. Post-processing per the spec's static column: MSAA ×4, depth of field
+ *   ("miniature", focused on the block centre), bloom only at night (strength 0.15), AgX with a
+ *   ColorGrading per preset, no SSAO/SSR, one shadow cascade 1024² with PCF.
+ * - ANIMATED (parked, M5): 30 fps (20 when warm). Rain and snow particles, swaying trees, and
+ *   every change of the scene moves there over 3 s — light, materials, snow settling or melting
+ *   in patches, particles fading in and out. DOF fades out, bloom runs at a reduced resolution, dynamic
+ *   resolution 0.6–1.0 ([RenderQuality]). Leaving it snaps everything to its final state and
+ *   draws one static frame.
+ *
+ * Weather changes the scene only through material parameters, light, fog and the ready snow
+ * layers (SNOW_ROOF_*, SNOW_GROUND_*); geometry is never replaced. Night lights are emissive
+ * materials, no point lights. Materials, ColorGradings and IBLs are created when a city loads;
+ * a steady animated frame only sets a few parameters.
  */
 class SceneRenderer(
     context: Context,
@@ -98,6 +118,8 @@ class SceneRenderer(
     private val assetLoader = AssetLoader(engine, materialProvider, entityManager)
     private val resourceLoader = ResourceLoader(engine, true)
     private val iblLibrary = IblLibrary(engine)
+    private val customMaterials = CustomMaterials(engine)
+    private val snow = SnowLayers(engine, scene)
 
     /** Neutral AgX grading until the city's presets are loaded. */
     private val defaultGrading: ColorGrading = ColorGrading.Builder().toneMapper(ToneMapper.Agx()).build(engine)
@@ -116,10 +138,22 @@ class SceneRenderer(
     private val scheduler = FrameScheduler(clock, ::drawFrame)
     private val bloomOptions = View.BloomOptions()
     private val fogOptions = View.FogOptions()
+    private val dofOptions = View.DepthOfFieldOptions().apply {
+        enabled = true
+        cocScale = DOF_COC_SCALE
+        filter = View.DepthOfFieldOptions.Filter.MEDIAN
+        nativeResolution = false
+    }
+    private val msaaOptions = View.MultiSampleAntiAliasingOptions()
+    private val dynResOptions = View.DynamicResolutionOptions()
+    private val frameRateOptions = Renderer.FrameRateOptions()
+    private val displayInfo = Renderer.DisplayInfo()
 
     private var swapChain: SwapChain? = null
     private var asset: FilamentAsset? = null
     private var materials: MaterialController? = null
+    private var foliage: FoliageMaterials? = null
+    private var precipitation: PrecipitationLayer? = null
     private var loadJob: Job? = null
     private var loading = false
     private var loadStartedAt = 0L
@@ -129,14 +163,45 @@ class SceneRenderer(
     private var viewportWidth = 0
     private var viewportHeight = 0
     private var stableArea: PixelRect? = null
-    private var lighting: Lighting? = null
-    private var sceneState: SceneState? = null
     private var destroyed = false
 
-    /** Snow layers of the loaded asset and how much of it is in the scene now. */
-    private var snowRoof = IntArray(0)
-    private var snowGround = IntArray(0)
-    private var snowShown = SnowLevel.NONE
+    /** Target of the scene (the latest frame) and what is on screen now. */
+    private var lighting: Lighting? = null
+    private var sceneState: SceneState? = null
+    private var shownLighting: Lighting? = null
+
+    /** A parked transition from [transitionFrom] to [lighting], with its elapsed time. */
+    private var transitionFrom: Lighting? = null
+    private var transitionMs = 0L
+
+    /** Materials move on their own 3 s clock (a state change may come without a lighting change). */
+    private var materialsMs = TRANSITION_MS
+
+    private var framesDrawn = 0L
+
+    // ---- Live mode (M5) ------------------------------------------------------------------
+
+    private var live = LiveDecision()
+    private var quality = RenderQuality.of(FrameMode.ON_DEMAND, ThermalLevel.NORMAL)
+    private val sway = Ramp(0f)
+    private val dofWeight = Ramp(1f)
+    private val bloomWeight = Ramp(1f)
+    private val precip = PrecipFader()
+
+    /** Animation clock: seconds, wrapped at the shaders' WRAP so float precision never degrades. */
+    private var animTime = 0f
+    private var lastAnimFrameNanos = 0L
+    private var precipColorsDirty = true
+
+    /** Once-a-second statistics while animated. */
+    private var windowStartNanos = 0L
+    private var windowFrames = 0
+    private var windowCpuNanos = 0L
+    private var windowCpuMaxNanos = 0L
+
+    /** Frames Filament skipped (beginFrame false: the GPU is behind) in the current window. */
+    private var windowSkipped = 0
+    private var windowVsyncStart = 0L
 
     /** For the fog: camera distance to the block centre and the block's horizontal radius. */
     private var cameraDistance = 0.0
@@ -144,6 +209,7 @@ class SceneRenderer(
 
     /** Skybox colour actually set (after the AgX pre-compensation): the fog uses the same colour. */
     private val skyboxColor = FloatArray(3)
+    private val fogColor = FloatArray(3)
 
     /**
      * Extra frames after a surface is created or resized. Some compositors drop the first
@@ -163,25 +229,14 @@ class SceneRenderer(
         view.setScene(scene)
         view.setCamera(camera)
         view.setColorGrading(defaultGrading)
-        view.setAntiAliasing(View.AntiAliasing.NONE)
-        view.setMultiSampleAntiAliasingOptions(
-            View.MultiSampleAntiAliasingOptions().apply { enabled = true; sampleCount = 4 },
-        )
         view.setShadowType(View.ShadowType.PCF)
         view.setAmbientOcclusionOptions(View.AmbientOcclusionOptions().apply { enabled = false })
         view.setScreenSpaceReflectionsOptions(View.ScreenSpaceReflectionsOptions().apply { enabled = false })
-        view.setDynamicResolutionOptions(View.DynamicResolutionOptions().apply { enabled = false })
-        view.setDepthOfFieldOptions(
-            View.DepthOfFieldOptions().apply {
-                enabled = true
-                cocScale = DOF_COC_SCALE
-                filter = View.DepthOfFieldOptions.Filter.MEDIAN
-                nativeResolution = false
-            },
-        )
+        view.setDepthOfFieldOptions(dofOptions)
         bloomOptions.enabled = false
         bloomOptions.strength = BLOOM_STRENGTH
-        view.setBloomOptions(bloomOptions)
+        fogOptions.color = fogColor
+        applyQuality()
 
         LightManager.Builder(LightManager.Type.DIRECTIONAL)
             .color(1f, 0.96f, 0.9f)
@@ -253,12 +308,80 @@ class SceneRenderer(
         if (!destroyed) scheduler.requestFrame()
     }
 
+    // ---- Live mode ------------------------------------------------------------------------
+
+    /**
+     * Frame mode, rate and quality from the [AnimationPolicy]. Leaving ANIMATED takes effect in
+     * this call: transitions jump to their end, particles and sway stop, depth of field is back,
+     * and exactly one static frame follows on the next vsync.
+     */
+    fun setLive(decision: LiveDecision) {
+        if (destroyed || decision == live) return
+        val wasAnimated = live.animated
+        live = decision
+        quality = RenderQuality.of(decision.mode, decision.thermal)
+        applyQuality()
+        if (decision.animated) {
+            sway.target = 1f
+            dofWeight.target = if (quality.depthOfField) 1f else 0f
+            bloomWeight.target = if (quality.bloom) 1f else 0f
+            if (!wasAnimated) {
+                lastAnimFrameNanos = 0L
+                windowStartNanos = 0L
+                Log.i(TAG, "live: ANIMATED ${decision.fps} fps (${decision.thermal})")
+            }
+            scheduler.setAnimated(decision.fps)
+        } else {
+            if (wasAnimated) Log.i(TAG, "live: ON_DEMAND (${decision.reason})")
+            snapToStatic()
+            scheduler.setOnDemand()
+        }
+        publishMode()
+    }
+
+    /** Every parked transition to its end, no particles, trees at rest: a plain static frame. */
+    private fun snapToStatic() {
+        finishTransition()
+        sway.target = 0f
+        sway.snap()
+        foliage?.setMotion(animTime, 0f)
+        dofWeight.target = if (quality.depthOfField) 1f else 0f
+        dofWeight.snap()
+        applyDof()
+        bloomWeight.target = if (quality.bloom) 1f else 0f
+        bloomWeight.snap()
+        shownLighting?.let(::applyBloom)
+        snow.snap()
+        precip.step(0, animated = false)
+        precipitation?.show(scene, false)
+    }
+
+    private fun applyQuality() {
+        val q = quality
+        msaaOptions.enabled = q.msaa
+        msaaOptions.sampleCount = 4
+        view.setMultiSampleAntiAliasingOptions(msaaOptions)
+        view.setAntiAliasing(if (q.fxaa) View.AntiAliasing.FXAA else View.AntiAliasing.NONE)
+        dynResOptions.enabled = q.dynamicResolution
+        dynResOptions.minScale = q.minScale
+        dynResOptions.maxScale = q.maxScale
+        view.setDynamicResolutionOptions(dynResOptions)
+        bloomOptions.resolution = q.bloomResolution
+        view.setBloomOptions(bloomOptions)
+        // Dynamic resolution aims at the frame interval of the animation (in vsyncs).
+        val refresh = 1e9f / scheduler.vsyncPeriodNanos
+        displayInfo.refreshRate = refresh
+        renderer.setDisplayInfo(displayInfo)
+        frameRateOptions.interval = if (live.animated && live.fps > 0) max(1, (refresh / live.fps).roundToInt()) else 1
+        renderer.setFrameRateOptions(frameRateOptions)
+    }
+
     // ---- City loading ---------------------------------------------------------------------
 
     /**
      * Loads the city's .glb and the IBL sets its presets use. Files are read on IO; the asset,
-     * IBLs and one ColorGrading per preset are created on the main thread; textures stream in
-     * over the next frames. Until then the background colour is shown.
+     * IBLs, own materials and one ColorGrading per preset are created on the main thread;
+     * textures stream in over the next frames. Until then the background colour is shown.
      */
     fun loadCity(city: City) {
         if (destroyed) return
@@ -267,22 +390,40 @@ class SceneRenderer(
         loadStartedAt = SystemClock.uptimeMillis()
         _stats.value = _stats.value.copy(firstSceneFrameMs = null, loading = true)
         createGradings(city)
-        lighting?.let(::applyLighting)
+        lighting?.let { showLighting(it) }
         // Every set the lighting may pick, day_overcast included (clouds swap it in), is created
         // here once: switching later never allocates.
         val iblNames = LightingMixer.iblSets(city.presets) - iblLibrary.names
+        val needMaterials = !customMaterials.loaded
         loadJob = scope.launch {
             val glb = async(Dispatchers.IO) { readAsset(city.scenePath) }
             val ibls = withContext(Dispatchers.IO) {
                 iblNames.mapNotNull { name -> readAsset(CityRegistry.iblPath(name))?.let { name to it } }.toMap()
             }
+            val materialFiles = if (!needMaterials) emptyMap() else withContext(Dispatchers.IO) {
+                CustomMaterials.FILES.mapNotNull { path -> readAsset(path)?.let { path to it } }.toMap()
+            }
             if (destroyed) return@launch
             iblLibrary.create(ibls)
-            lighting?.let(::applyLighting)
+            createCustomMaterials(materialFiles)
+            lighting?.let { showLighting(it) }
             val bytes = glb.await() ?: return@launch
             if (destroyed) return@launch
             replaceAsset(bytes, city.scenePath)
         }
+    }
+
+    private fun createCustomMaterials(files: Map<String, ByteArray>) {
+        if (files.isEmpty()) return
+        customMaterials.create(files)
+        if (precipitation == null) {
+            precipitation = customMaterials.precipitation?.let { PrecipitationLayer(engine, it) }
+        }
+        Log.i(
+            TAG,
+            "Own materials: foliage=${customMaterials.foliage != null} precipitation=${precipitation != null} " +
+                "snow=${customMaterials.snow != null}",
+        )
     }
 
     private fun readAsset(path: String): ByteArray? = try {
@@ -318,13 +459,10 @@ class SceneRenderer(
         }
         resourceLoader.asyncBeginLoad(newAsset)
         newAsset.releaseSourceData()
-        // Snow layers go in and out with the weather; the precipitation box (M5) is never drawn.
+        // Snow layers go in and out with the weather; FX boxes (the precipitation volume) are never drawn.
         val names = newAsset.entities.associateWith { newAsset.getName(it) }
         val visible = newAsset.entities.filter { e -> names[e].let { !SceneNodes.isSnow(it) && !SceneNodes.isFx(it) } }
             .toIntArray()
-        snowRoof = newAsset.entities.filter { SceneNodes.isSnowRoof(names[it]) }.toIntArray()
-        snowGround = newAsset.entities.filter { SceneNodes.isSnowGround(names[it]) }.toIntArray()
-        snowShown = SnowLevel.NONE
         scene.addEntities(visible)
         // gltfio leaves shadows off; the block (snow included) casts and receives the sun's shadow.
         val rm = engine.renderableManager
@@ -336,25 +474,59 @@ class SceneRenderer(
         }
         asset = newAsset
         loading = true
-        materials = try {
-            MaterialController(engine, newAsset, GlbMaterials.parse(bytes))
+        val table = try {
+            GlbMaterials.parse(bytes)
         } catch (e: Exception) {
             Log.e(TAG, "Cannot read materials of $name", e)
             null
         }
+        // Own foliage material first, so the controller tints (and sways) those instances.
+        foliage = if (table != null) customMaterials.foliage?.let { FoliageMaterials(engine, it) }?.also { it.install(newAsset, table) } else null
+        snow.set(
+            roofEntities = newAsset.entities.filter { SceneNodes.isSnowRoof(names[it]) }.toIntArray(),
+            groundEntities = newAsset.entities.filter { SceneNodes.isSnowGround(names[it]) }.toIntArray(),
+            material = customMaterials.snow,
+            asset = newAsset,
+            table = table,
+        )
+        materials = table?.let { MaterialController(engine, newAsset, it) }
         // The camera fits the block without snow, so snow never moves the camera.
         fitPoints = meshBoxCorners(newAsset, visible.toHashSet())
         bounds = boundsOf(fitPoints)
         blockRadius = bounds?.let { sqrt(it.halfExtent.x * it.halfExtent.x + it.halfExtent.z * it.halfExtent.z) } ?: 0.0
+        setPrecipVolume(newAsset, names)
         Log.i(
             TAG,
             "Loaded $name: ${newAsset.entities.size} entities, ${visible.size} in scene, " +
-                "snow ${snowRoof.size}+${snowGround.size}, bounds=$bounds",
+                "foliage ${foliage?.count ?: 0}, bounds=$bounds",
         )
-        lighting?.let(::applyLighting)
-        sceneState?.let(::applyState)
+        lighting?.let { showLighting(it) }
+        sceneState?.let { applyStateNow(it) }
         updateCamera()
         requestFrame()
+    }
+
+    /** FX_PRECIP_VOLUME's world transform, or the block's box up to 40 m when the scene has none. */
+    private fun setPrecipVolume(a: FilamentAsset, names: Map<Int, String?>) {
+        val layer = precipitation ?: return
+        val fx = a.entities.firstOrNull { names[it] == SceneNodes.FX_PRECIP_VOLUME }
+        val m = FloatArray(16)
+        if (fx != null) {
+            val tm = engine.transformManager
+            tm.getWorldTransform(tm.getInstance(fx), m)
+        } else {
+            val b = bounds ?: return
+            val top = max(b.center.y + b.halfExtent.y, FALLBACK_PRECIP_TOP)
+            m[0] = b.halfExtent.x.toFloat()
+            m[5] = (top / 2).toFloat()
+            m[10] = b.halfExtent.z.toFloat()
+            m[12] = b.center.x.toFloat()
+            m[13] = (top / 2).toFloat()
+            m[14] = b.center.z.toFloat()
+            m[15] = 1f
+            Log.w(TAG, "No ${SceneNodes.FX_PRECIP_VOLUME} in the scene: particles fill the block's box")
+        }
+        layer.setVolume(m)
     }
 
     private fun clearAsset() {
@@ -363,11 +535,11 @@ class SceneRenderer(
         resourceLoader.evictResourceData()
         scene.removeEntities(old.entities)
         assetLoader.destroyAsset(old)
+        foliage?.clear()
+        foliage = null
+        snow.clear()
         asset = null
         materials = null
-        snowRoof = IntArray(0)
-        snowGround = IntArray(0)
-        snowShown = SnowLevel.NONE
         loading = false
         bounds = null
         fitPoints = emptyList()
@@ -414,52 +586,61 @@ class SceneRenderer(
         return SceneBounds((lo + hi) * 0.5, (hi - lo) * 0.5)
     }
 
-    // ---- Lighting --------------------------------------------------------------------------
+    // ---- Scene state and lighting ------------------------------------------------------------
 
     /**
-     * New scene state and lighting. Ignored when nothing changed, so equal inputs cost no frame;
-     * otherwise exactly one frame is drawn (changes apply at once — smooth 3 s transitions
-     * arrive with the live mode in M5).
+     * New scene state and lighting. Ignored when nothing changed, so equal inputs cost no frame.
+     * In static mode the change applies at once and exactly one frame is drawn; while animated
+     * it moves there over 3 s from whatever is on screen now.
      */
     fun setFrame(frame: SceneFrame) {
         if (destroyed) return
         val lightingChanged = frame.lighting != lighting
         val stateChanged = frame.state != sceneState
         if (!lightingChanged && !stateChanged) return
-        if (lightingChanged) {
-            lighting = frame.lighting
-            applyLighting(frame.lighting)
-        }
-        if (stateChanged) {
-            sceneState = frame.state
-            applyState(frame.state)
+        lighting = frame.lighting
+        sceneState = frame.state
+        val shown = shownLighting
+        if (live.animated && shown != null) {
+            if (lightingChanged) {
+                transitionFrom = shown
+                transitionMs = 0L
+            }
+            if (stateChanged) {
+                materials?.beginTransition(frame.state)
+                materialsMs = 0L
+                snow.setTarget(frame.state.snow)
+                precip.setTarget(frame.state.precipitation)
+            }
+        } else {
+            if (lightingChanged) showLighting(frame.lighting)
+            if (stateChanged) applyStateNow(frame.state)
         }
         requestFrame()
     }
 
-    private fun applyState(s: SceneState) {
+    private fun applyStateNow(s: SceneState) {
         materials?.apply(s)
-        setSnow(s.snow)
+        snow.setTarget(s.snow)
+        precip.setTarget(s.precipitation)
+        if (!live.animated) snow.snap()
     }
 
-    /** SNOW_ROOF_* for LIGHT, plus SNOW_GROUND_* for HEAVY: whole nodes go in or out of the Scene. */
-    private fun setSnow(level: SnowLevel) {
-        if (level == snowShown) return
-        val roofNow = level != SnowLevel.NONE
-        val groundNow = level == SnowLevel.HEAVY
-        val roofWas = snowShown != SnowLevel.NONE
-        val groundWas = snowShown == SnowLevel.HEAVY
-        if (roofNow != roofWas) if (roofNow) scene.addEntities(snowRoof) else scene.removeEntities(snowRoof)
-        if (groundNow != groundWas) if (groundNow) scene.addEntities(snowGround) else scene.removeEntities(snowGround)
-        snowShown = level
-        Log.d(TAG, "snow $level")
+    private fun finishTransition() {
+        transitionFrom = null
+        lighting?.let { if (it != shownLighting) showLighting(it) }
+        materialsMs = TRANSITION_MS
+        materials?.step(1f)
     }
 
-    private fun applyLighting(l: Lighting) {
+    /** Puts [l] on screen (the target, or a step of a parked transition when [quiet]). */
+    private fun showLighting(l: Lighting, quiet: Boolean = false) {
+        shownLighting = l
         // The Skybox is tone-mapped like the scene: feed it the colour AgX turns into the preset's.
         val bg = AgxInverse.skyboxColorFor(l.background.toArray())
         skybox.setColor(bg[0], bg[1], bg[2], 1f)
         bg.copyInto(skyboxColor, endIndex = 3)
+        precipColorsDirty = true
 
         val lm = engine.lightManager
         val sun = lm.getInstance(sunEntity)
@@ -475,14 +656,27 @@ class SceneRenderer(
         applyExposure(l.ev100)
         view.setColorGrading(gradings[l.grading] ?: defaultGrading)
         materials?.setEmissive(l.emissive)
+        applyBloom(l)
+        applyFog(quiet)
+    }
 
-        val bloomOn = l.bloom > 0.01f
-        if (bloomOn != bloomOptions.enabled || bloomOn) {
-            bloomOptions.enabled = bloomOn
-            bloomOptions.strength = BLOOM_STRENGTH * l.bloom.coerceIn(0f, 1f)
-            view.setBloomOptions(bloomOptions)
-        }
-        applyFog()
+    /** Night bloom from the preset, times the quality weight (WARM fades it out while animated). */
+    private fun applyBloom(l: Lighting) {
+        val w = l.bloom.coerceIn(0f, 1f) * bloomWeight.eased
+        val on = w > 0.01f
+        if (on == bloomOptions.enabled && !on) return
+        bloomOptions.enabled = on
+        bloomOptions.strength = BLOOM_STRENGTH * w
+        view.setBloomOptions(bloomOptions)
+    }
+
+    private fun applyDof() {
+        val w = dofWeight.eased
+        val on = w > 0.001f
+        if (on == dofOptions.enabled && dofOptions.cocScale == DOF_COC_SCALE * w) return
+        dofOptions.enabled = on
+        dofOptions.cocScale = DOF_COC_SCALE * w
+        view.setDepthOfFieldOptions(dofOptions)
     }
 
     /**
@@ -492,8 +686,8 @@ class SceneRenderer(
      * The fog starts in front of the block centre and is cut off behind the block, so the
      * background itself is never fogged.
      */
-    private fun applyFog() {
-        val l = lighting
+    private fun applyFog(quiet: Boolean = false) {
+        val l = shownLighting
         if (l == null || l.fogDensity <= 0.0 || cameraDistance <= 0.0) {
             if (fogOptions.enabled) {
                 fogOptions.enabled = false
@@ -501,7 +695,8 @@ class SceneRenderer(
             }
             return
         }
-        fogOptions.color = skyboxColor.copyOf()
+        skyboxColor.copyInto(fogColor)
+        fogOptions.color = fogColor
         fogOptions.density = l.fogDensity.toFloat()
         fogOptions.maximumOpacity = l.fogMaxOpacity
         fogOptions.distance = (cameraDistance - blockRadius * FOG_START).coerceAtLeast(0.0).toFloat()
@@ -512,11 +707,13 @@ class SceneRenderer(
         fogOptions.fogColorFromIbl = false
         fogOptions.enabled = true
         view.setFogOptions(fogOptions)
-        Log.d(
-            TAG,
-            "fog density=${fogOptions.density} max=${fogOptions.maximumOpacity} from=${fogOptions.distance} " +
-                "cut=${fogOptions.cutOffDistance} colour=${fogOptions.color.joinToString { "%.3f".format(it) }}",
-        )
+        if (!quiet) {
+            Log.d(
+                TAG,
+                "fog density=${fogOptions.density} max=${fogOptions.maximumOpacity} from=${fogOptions.distance} " +
+                    "cut=${fogOptions.cutOffDistance} colour=${fogColor.joinToString { "%.3f".format(it) }}",
+            )
+        }
     }
 
     /**
@@ -530,39 +727,160 @@ class SceneRenderer(
 
     // ---- Frame ---------------------------------------------------------------------------
 
+    /** One animated step: clock, transitions, ramps, particles. Only parameters change here. */
+    private fun animate(frameTimeNanos: Long) {
+        val dtNanos = if (lastAnimFrameNanos == 0L) 0L else (frameTimeNanos - lastAnimFrameNanos).coerceIn(0L, MAX_STEP_NANOS)
+        lastAnimFrameNanos = frameTimeNanos
+        val dtMs = dtNanos / 1_000_000L
+        animTime = (animTime + dtNanos / 1e9f) % PrecipMesh.WRAP_SECONDS
+
+        val from = transitionFrom
+        val to = lighting
+        if (from != null && to != null) {
+            transitionMs += dtMs
+            val p = transitionMs.toFloat() / TRANSITION_MS
+            if (p >= 1f) {
+                transitionFrom = null
+                showLighting(to, quiet = true)
+            } else {
+                showLighting(from.lerpTo(to, ease(p)), quiet = true)
+            }
+        }
+        if (materialsMs < TRANSITION_MS) {
+            materialsMs = (materialsMs + dtMs).coerceAtMost(TRANSITION_MS)
+            materials?.step(ease(materialsMs.toFloat() / TRANSITION_MS))
+        }
+
+        sway.step(dtMs)
+        foliage?.setMotion(animTime, sway.eased)
+        if (dofWeight.step(dtMs)) applyDof()
+        if (bloomWeight.step(dtMs)) shownLighting?.let(::applyBloom)
+        snow.step(dtMs)
+
+        precip.step(dtMs, animated = true)
+        val layer = precipitation ?: return
+        layer.show(scene, precip.visible)
+        if (precip.visible) {
+            if (precipColorsDirty) {
+                layer.setColors(PrecipLook.rainColor(skyboxColor), PrecipLook.snowColor(skyboxColor))
+                precipColorsDirty = false
+            }
+            layer.update(animTime, precip.intensity, precip.kind)
+        }
+    }
+
     private fun drawFrame(frameTimeNanos: Long): Boolean {
         if (destroyed) return true
         val sc = swapChain ?: return true
         if (viewportWidth == 0 || viewportHeight == 0) return true
 
+        val started = System.nanoTime()
         if (loading) {
             resourceLoader.asyncUpdateLoad()
             if (resourceLoader.asyncGetLoadProgress() >= 1f) loading = false
         }
-        val started = System.nanoTime()
+        val animated = live.animated
+        if (animated) animate(frameTimeNanos)
         if (!renderer.beginFrame(sc, frameTimeNanos)) {
-            Log.d(TAG, "beginFrame skipped, retry on next vsync")
+            if (animated) windowSkipped++ else Log.d(TAG, "beginFrame skipped, retry on next vsync")
             return false
         }
         renderer.render(view)
         renderer.endFrame()
-        val cpuMs = (System.nanoTime() - started) / 1e6f
+        val cpuNanos = System.nanoTime() - started
 
+        if (animated) {
+            countAnimatedFrame(frameTimeNanos, cpuNanos)
+        } else {
+            publishStaticFrame(cpuNanos)
+        }
+        if (settleFrames > 0) settleFrames--
+        // The animation loop keeps drawing anyway; only a static frame asks for a retry.
+        return animated || (!loading && settleFrames == 0)
+    }
+
+    private fun publishStaticFrame(cpuNanos: Long) {
+        framesDrawn++
         val now = SystemClock.uptimeMillis()
         val s = _stats.value
-        val sceneReady = asset != null && !loading && lighting?.let { iblLibrary[it.ibl] != null } == true
-        Log.d(TAG, "frame #${s.framesDrawn + 1} ${viewportWidth}x$viewportHeight loading=$loading")
+        val sceneReady = asset != null && !loading && shownLighting?.let { iblLibrary[it.ibl] != null } == true
+        Log.d(TAG, "frame #$framesDrawn ${viewportWidth}x$viewportHeight loading=$loading")
         _stats.value = s.copy(
-            framesDrawn = s.framesDrawn + 1,
+            framesDrawn = framesDrawn,
             lastFrameUptimeMs = now,
             firstSceneFrameMs = s.firstSceneFrameMs ?: if (sceneReady) now - loadStartedAt else null,
             loading = !sceneReady,
             viewportWidth = viewportWidth,
             viewportHeight = viewportHeight,
-            lastFrameCpuMs = cpuMs,
+            lastFrameCpuMs = cpuNanos / 1e6f,
+            mode = FrameMode.ON_DEMAND,
+            targetFps = 0,
+            fps = 0f,
         )
-        if (settleFrames > 0) settleFrames--
-        return !loading && settleFrames == 0
+    }
+
+    /** Animated frames are counted, and published once a second (no allocation per frame). */
+    private fun countAnimatedFrame(frameTimeNanos: Long, cpuNanos: Long) {
+        framesDrawn++
+        if (windowStartNanos == 0L) {
+            windowVsyncStart = scheduler.animatedVsyncs
+            windowStartNanos = frameTimeNanos
+            windowFrames = 0
+            windowCpuNanos = 0L
+            windowCpuMaxNanos = 0L
+        }
+        windowFrames++
+        windowCpuNanos += cpuNanos
+        if (cpuNanos > windowCpuMaxNanos) windowCpuMaxNanos = cpuNanos
+        val elapsed = frameTimeNanos - windowStartNanos
+        if (elapsed < STATS_WINDOW_NANOS && _stats.value.mode == FrameMode.ANIMATED) return
+        // Frames drawn after the first one span `elapsed`.
+        val fps = if (elapsed > 0) (windowFrames - 1) * 1e9f / elapsed else 0f
+        val avg = windowCpuNanos / 1e6f / windowFrames
+        val worst = windowCpuMaxNanos / 1e6f
+        val now = SystemClock.uptimeMillis()
+        val s = _stats.value
+        val sceneReady = asset != null && !loading
+        _stats.value = s.copy(
+            framesDrawn = framesDrawn,
+            lastFrameUptimeMs = now,
+            firstSceneFrameMs = s.firstSceneFrameMs ?: if (sceneReady) now - loadStartedAt else null,
+            loading = !sceneReady,
+            viewportWidth = viewportWidth,
+            viewportHeight = viewportHeight,
+            lastFrameCpuMs = cpuNanos / 1e6f,
+            mode = FrameMode.ANIMATED,
+            targetFps = live.fps,
+            fps = if (elapsed >= STATS_WINDOW_NANOS) fps else s.fps,
+            cpuAvgMs = avg,
+            cpuMaxMs = worst,
+        )
+        if (elapsed >= STATS_WINDOW_NANOS) {
+            Log.i(
+                TAG,
+                String.format(
+                    Locale.US,
+                    "animated: %.1f fps (target %d), CPU avg %.2f ms, max %.2f ms, GPU behind %d, vsync %d (%.1f ms), %dx%d, precip %s %.2f",
+                    fps, live.fps, avg, worst, windowSkipped, scheduler.animatedVsyncs - windowVsyncStart,
+                    scheduler.vsyncPeriodNanos / 1e6f, viewportWidth, viewportHeight, precip.kind, precip.intensity,
+                ),
+            )
+            windowStartNanos = frameTimeNanos
+            windowFrames = 1
+            windowCpuNanos = cpuNanos
+            windowCpuMaxNanos = cpuNanos
+            windowSkipped = 0
+            windowVsyncStart = scheduler.animatedVsyncs
+        }
+    }
+
+    private fun publishMode() {
+        val s = _stats.value
+        _stats.value = s.copy(
+            mode = live.mode,
+            targetFps = live.fps,
+            fps = if (live.animated) s.fps else 0f,
+        )
     }
 
     private fun updateCamera() {
@@ -597,11 +915,14 @@ class SceneRenderer(
         scope.cancel()
         destroySwapChain()
         clearAsset()
+        precipitation?.destroy(scene)
+        precipitation = null
 
         resourceLoader.destroy()
         assetLoader.destroy()
         materialProvider.destroyMaterials()
         materialProvider.destroy()
+        customMaterials.destroy()
 
         scene.setIndirectLight(null)
         iblLibrary.destroy()
@@ -642,6 +963,14 @@ class SceneRenderer(
 
         /** Fog thins out with height (per metre): a little denser in the streets than at the roofs. */
         private const val FOG_HEIGHT_FALLOFF = 0.004f
+
+        /** Without FX_PRECIP_VOLUME the particles fill the block's box up to at least this height, m. */
+        private const val FALLBACK_PRECIP_TOP = 40.0
+
+        /** A long gap (a pause, a slow frame) advances the animation by at most this much. */
+        private const val MAX_STEP_NANOS = 100_000_000L
+
+        private const val STATS_WINDOW_NANOS = 1_000_000_000L
 
         /** Direction the light travels. Azimuth 0 = −Z ("north"), 90 = +X ("east"). */
         fun sunDirection(azimuthDeg: Double, elevationDeg: Double): FloatArray {

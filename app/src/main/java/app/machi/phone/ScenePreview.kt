@@ -26,20 +26,38 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import app.machi.appGraph
 import app.machi.city.City
+import app.machi.data.car.MotionState
+import app.machi.render.LiveMode
 import app.machi.render.PixelRect
 import app.machi.render.SceneRenderer
 import app.machi.scene.SceneFrame
+import app.machi.scene.weatherKey
 import com.google.android.filament.android.UiHelper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 
 /** Fraction of the preview covered by the simulated card panel (left side in landscape, bottom in portrait). */
 private const val PANEL_FRACTION = 0.4f
+
+/** Name of the phone preview's live mode in [app.machi.render.LiveRegistry]. */
+const val LIVE_NAME = "phone"
+
+/** The phone knows no speed: UNKNOWN, which the policy treats as driving. */
+private val PHONE_MOTION = MutableStateFlow(MotionState.UNKNOWN)
 
 /**
  * Phone preview: the same SceneRenderer as in the car, drawing into a SurfaceView, with the
  * same city and the same scene flow (weather and its history, time of day, debug overrides).
  * With [simulatePanel] a translucent box stands in for the Android Auto card panel and the
  * stable area passed to the renderer excludes it — the block must stay fully visible.
+ *
+ * Live mode: the phone has no speed of its own, so its motion is UNKNOWN (= driving) and the
+ * preview stays static — unless the debug tab overrides the motion (debug builds only).
  */
 @Composable
 fun ScenePreview(
@@ -53,25 +71,52 @@ fun ScenePreview(
     val lifecycleOwner = LocalLifecycleOwner.current
     val renderer = remember { SceneRenderer(context) }
     var size by remember { mutableStateOf(IntSize.Zero) }
+    val graph = context.appGraph
+    val liveScope = remember(renderer) { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
+    val live = remember(renderer) {
+        LiveMode(
+            name = LIVE_NAME,
+            scope = liveScope,
+            motion = PHONE_MOTION,
+            settings = graph.settings.settings,
+            thermal = graph.thermal,
+            overrides = graph.debug.overrides,
+            registry = graph.live,
+            apply = renderer::setLive,
+        )
+    }
 
     DisposableEffect(renderer, lifecycleOwner) {
         onRendererReady(renderer)
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> renderer.resume()
-                Lifecycle.Event.ON_STOP -> renderer.pause()
+                Lifecycle.Event.ON_START -> {
+                    renderer.resume()
+                    live.setVisible(true)
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    live.setVisible(false)
+                    renderer.pause()
+                }
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            live.close()
+            liveScope.cancel()
             renderer.destroy()
         }
     }
 
     LaunchedEffect(renderer, city) { renderer.loadCity(city) }
-    LaunchedEffect(renderer, frame) { frame?.let(renderer::setFrame) }
+    LaunchedEffect(renderer, frame) {
+        frame?.let {
+            renderer.setFrame(it)
+            live.setWeather(it.state.weatherKey)
+        }
+    }
 
     val landscape = size.width > size.height
     LaunchedEffect(size, simulatePanel) {
