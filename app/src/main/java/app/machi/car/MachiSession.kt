@@ -66,9 +66,9 @@ class MachiSession : Session() {
         surfaceHost = CarSurfaceHost(carContext, sceneRenderer).also { it.register() }
         carData = CarDataRepository(carContext, graph.diagnostics, lifecycleScope)
         lifecycleScope.launch {
-            // Lighting follows sun times, the debug phase and the host theme while the screen is visible.
+            // The scene follows weather, time of day, debug overrides and the host theme while visible.
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                graph.lighting(city, darkMode).collect { sceneRenderer.setLighting(it) }
+                graph.scene(city, darkMode).collect { sceneRenderer.setFrame(it) }
             }
         }
 

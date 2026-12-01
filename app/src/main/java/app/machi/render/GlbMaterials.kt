@@ -100,12 +100,16 @@ enum class MaterialGroup(val prefix: String) {
     }
 }
 
-/** Node prefixes the renderer keeps out of the scene in M3: snow layers (M4) and the precipitation box (M5). */
+/** Node name conventions: snow layers shown by weather, FX boxes never drawn. */
 object SceneNodes {
     const val SNOW_ROOF = "SNOW_ROOF_"
     const val SNOW_GROUND = "SNOW_GROUND_"
     const val FX = "FX_"
 
-    fun hiddenInM3(nodeName: String?): Boolean =
-        nodeName != null && (nodeName.startsWith(SNOW_ROOF) || nodeName.startsWith(SNOW_GROUND) || nodeName.startsWith(FX))
+    fun isSnowRoof(nodeName: String?): Boolean = nodeName?.startsWith(SNOW_ROOF) == true
+    fun isSnowGround(nodeName: String?): Boolean = nodeName?.startsWith(SNOW_GROUND) == true
+    fun isSnow(nodeName: String?): Boolean = isSnowRoof(nodeName) || isSnowGround(nodeName)
+
+    /** Helper volumes (FX_PRECIP_VOLUME for the M5 precipitation): never in the scene. */
+    fun isFx(nodeName: String?): Boolean = nodeName?.startsWith(FX) == true
 }

@@ -9,6 +9,12 @@ data class Rgb(val r: Float, val g: Float, val b: Float) {
     operator fun times(k: Float) = Rgb(r * k, g * k, b * k)
     fun toArray() = floatArrayOf(r, g, b)
 
+    /** Relative luminance (Rec. 709, linear). */
+    fun luminance(): Float = 0.2126f * r + 0.7152f * g + 0.0722f * b
+
+    /** Grey of the same luminance. */
+    fun grey(): Rgb = luminance().let { Rgb(it, it, it) }
+
     companion object {
         /** "#RRGGBB" as written in city.json (sRGB) → linear. */
         fun fromHex(hex: String): Rgb = Colors.hexToLinear(hex).let { Rgb(it[0], it[1], it[2]) }
@@ -65,47 +71,117 @@ data class Lighting(
     val shadows: Boolean,
     /** Preset whose ColorGrading is active (one ColorGrading per preset, switched mid-transition). */
     val grading: DayPhase,
+    /** Filament fog density per metre; 0 = no fog. Fog colour is always the background colour. */
+    val fogDensity: Double = 0.0,
+    /** Fog never hides more than this share of the block. */
+    val fogMaxOpacity: Float = 0f,
+)
+
+/** The weather part of the sky, taken from [SceneState]. */
+data class SkyState(
+    val cloudiness: Float = 0f,
+    val storm: Boolean = false,
+    val fog: FogLevel = FogLevel.NONE,
 )
 
 /**
- * Mixes two neighbouring presets (pure, unit-tested).
+ * Mixes two neighbouring presets and lays the weather over them (pure, unit-tested).
  *
  * Continuous parameters (sun angles, colour and strength, IBL intensity, background, exposure,
  * emissive and bloom weights) are linear in the blend; discrete ones (IBL set, ColorGrading,
  * shadows) switch in the middle of the transition. Exposure and sun colour carry the smoothness.
+ *
+ * Weather: clouds weaken the sun from 1.0 to 0.35, swap the `day_clear` IBL for `day_overcast`
+ * (from 50% clouds, with its intensity matched so the ambient light does not jump) and turn
+ * the background greyer; a thunderstorm darkens the sky (no flashes); above 85% clouds the sun
+ * casts no shadows; haze and fog add Filament fog in the background colour.
  */
 object LightingMixer {
-    /** Above this cloud cover the sun casts no shadows. */
-    const val SHADOW_CLOUD_LIMIT = 85
+    /** Above this cloudiness the sun casts no shadows. */
+    const val SHADOW_CLOUD_LIMIT = 0.85f
+
+    /** Sun strength under a fully clouded sky (spec: 1.0 → 0.35). */
+    const val OVERCAST_SUN = 0.35f
+
+    const val CLEAR_IBL = "day_clear"
+    const val OVERCAST_IBL = "day_overcast"
+
+    /** From this cloudiness on, presets using [CLEAR_IBL] light the block with [OVERCAST_IBL]. */
+    const val OVERCAST_IBL_FROM = 0.5f
+
+    /**
+     * Intensity factor for [OVERCAST_IBL] in place of [CLEAR_IBL]: the overcast HDRI is brighter
+     * (SH band 0: 0.91 against 0.69), so the swap is matched to keep the ambient level.
+     */
+    const val OVERCAST_IBL_SCALE = 0.76
+
+    /** Under a full overcast the ambient light grows a little, softening the scene. */
+    const val CLOUD_AMBIENT_BOOST = 0.25
+
+    /** How far the background moves to grey at 100% clouds. */
+    const val CLOUD_GREY = 0.6f
+
+    /** Background brightness in a thunderstorm. */
+    const val STORM_SKY = 0.55f
+
+    /** Every IBL set the mixer may pick for these presets (all of them are loaded with the city). */
+    fun iblSets(presets: Map<DayPhase, ScenePreset>): Set<String> {
+        val names = presets.values.map { it.ibl }.toMutableSet()
+        if (CLEAR_IBL in names) names += OVERCAST_IBL
+        return names
+    }
+
+    fun forScene(presets: Map<DayPhase, ScenePreset>, state: SceneState, fog: FogConfig): Lighting =
+        mix(presets, state.blend, state.darkMode, SkyState(state.cloudiness, state.storm, state.fog), fog)
 
     fun mix(
         presets: Map<DayPhase, ScenePreset>,
         blend: PhaseBlend,
-        cloudCover: Int? = null,
         darkMode: Boolean = false,
+        sky: SkyState = SkyState(),
+        fog: FogConfig = FogConfig(),
     ): Lighting {
         val a = presets.getValue(blend.from)
         val b = presets.getValue(blend.to)
         val t = blend.t.coerceIn(0f, 1f)
         val td = t.toDouble()
         val dominant = presets.getValue(blend.dominant)
+        val clouds = sky.cloudiness.coerceIn(0f, 1f)
         val elevation = lerp(a.sunElevationDeg, b.sunElevationDeg, td)
         val darkEv = if (darkMode) lerp(a.darkModeEv, b.darkModeEv, td) else 0.0
-        val overcast = (cloudCover ?: 0) > SHADOW_CLOUD_LIMIT
+
+        val overcastIbl = dominant.ibl == CLEAR_IBL && clouds >= OVERCAST_IBL_FROM
+        val iblScale = (if (overcastIbl) OVERCAST_IBL_SCALE else 1.0) * (1.0 + CLOUD_AMBIENT_BOOST * clouds)
+
+        var background = a.background.lerp(b.background, t)
+        background = background.lerp(background.grey(), CLOUD_GREY * clouds)
+        if (sky.storm) background *= STORM_SKY
+        background *= 0.5.pow(darkEv).toFloat()
+
         return Lighting(
             blend = blend,
             sunAzimuthDeg = lerpAngle(a.sunAzimuthDeg, b.sunAzimuthDeg, td),
             sunElevationDeg = elevation,
             sunColor = a.sunColor.lerp(b.sunColor, t),
-            sunLux = lerp(a.sunLux, b.sunLux, td),
-            ibl = dominant.ibl,
-            iblIntensity = lerp(a.iblIntensity, b.iblIntensity, td),
-            background = a.background.lerp(b.background, t) * 0.5.pow(darkEv).toFloat(),
+            sunLux = lerp(a.sunLux, b.sunLux, td) * lerp(1f, OVERCAST_SUN, clouds),
+            ibl = if (overcastIbl) OVERCAST_IBL else dominant.ibl,
+            iblIntensity = lerp(a.iblIntensity, b.iblIntensity, td) * iblScale,
+            background = background,
             ev100 = lerp(a.ev100, b.ev100, td) + darkEv,
             emissive = lerp(a.emissive.weight, b.emissive.weight, t),
             bloom = lerp(a.bloom.weight, b.bloom.weight, t),
-            shadows = dominant.shadows && !overcast && elevation > 0.0,
+            shadows = dominant.shadows && clouds <= SHADOW_CLOUD_LIMIT && elevation > 0.0,
             grading = blend.dominant,
+            fogDensity = when (sky.fog) {
+                FogLevel.NONE -> 0.0
+                FogLevel.HAZE -> fog.hazeDensity
+                FogLevel.FOG -> fog.fogDensity
+            },
+            fogMaxOpacity = when (sky.fog) {
+                FogLevel.NONE -> 0f
+                FogLevel.HAZE -> fog.hazeMaxOpacity
+                FogLevel.FOG -> fog.fogMaxOpacity
+            },
         )
     }
 

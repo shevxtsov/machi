@@ -76,13 +76,24 @@ data class GradingJson(
     val tint: Float = 0f,
 )
 
+/** Filament fog densities (per metre) and the most of the block they may hide. */
 @Serializable
-data class FogSpec(val haze: Double = 0.002, val fog: Double = 0.01)
+data class FogSpec(
+    val haze: Double = 0.002,
+    val fog: Double = 0.01,
+    val hazeMaxOpacity: Float = 0.22f,
+    val fogMaxOpacity: Float = 0.7f,
+)
 
+/** Weather → scene thresholds; see [app.machi.scene.SceneThresholds]. */
 @Serializable
 data class ThresholdsSpec(
     val snowOnC: Double = 0.0,
     val snowHeavyC: Double = -5.0,
     val snowOffC: Double = 2.0,
+    /** How long it must stay warm without snowfall before the snow leaves (spec: 3 h). */
+    val snowOffHoldMin: Int = 180,
     val wetHoldMin: Int = 30,
+    /** Cloud cover above which an overcast haze appears (spec: 80%). */
+    val hazeCloudPct: Int = 80,
 )

@@ -1,22 +1,25 @@
 package app.machi.render
 
 import android.util.Log
+import app.machi.scene.SceneState
 import com.google.android.filament.Engine
 import com.google.android.filament.MaterialInstance
 import com.google.android.filament.gltfio.FilamentAsset
 
 /**
  * Groups the asset's material instances by the name of their source glTF material
- * (M_Foliage*, M_Ground*, M_Road*, M_Roof*, M_Emissive_*, M_Water*) and changes their
- * parameters relative to the values stored in the file.
+ * (M_Foliage*, M_Foliage_Sakura*, M_Ground*, M_Road*, M_Roof*, M_Emissive_*, M_Water*) and sets
+ * their parameters from the values stored in the file ([MaterialLook]).
  *
- * M3 drives only the night lighting of windows, signs and lamps ([setEmissive]); wet
- * surfaces, foliage tint and frost arrive with M4. Parameter names are the ones of gltfio's
- * ubershader materials (checked with [com.google.android.filament.Material.hasParameter]).
+ * Parameter names are those of gltfio's ubershader materials in Filament 1.81.0
+ * (`baseColorFactor` float4, `roughnessFactor` float, `emissiveFactor` float3,
+ * `emissiveStrength` float), checked with [com.google.android.filament.Material.hasParameter].
  */
 class MaterialController(engine: Engine, asset: FilamentAsset, table: GlbMaterialTable) {
 
-    private class Entry(val instance: MaterialInstance, val info: GltfMaterialInfo)
+    private class Entry(val instance: MaterialInstance, val info: GltfMaterialInfo) {
+        var applied: MaterialLook.Values? = null
+    }
 
     private val groups: Map<MaterialGroup, List<Entry>>
     private var emissiveWeight = -1f
@@ -42,6 +45,23 @@ class MaterialController(engine: Engine, asset: FilamentAsset, table: GlbMateria
 
     fun count(group: MaterialGroup): Int = groups[group]?.size ?: 0
 
+    /** Foliage tint, wet surfaces, icing, water ripples. Unchanged values are not pushed again. */
+    fun apply(state: SceneState) {
+        for ((group, entries) in groups) {
+            for (e in entries) {
+                val v = MaterialLook.values(group, e.info, state) ?: continue
+                if (v == e.applied) continue
+                e.applied = v
+                val m = e.instance.material
+                if (m.hasParameter(BASE_COLOR_FACTOR)) {
+                    val c = v.baseColor
+                    e.instance.setParameter(BASE_COLOR_FACTOR, c[0], c[1], c[2], c[3])
+                }
+                if (m.hasParameter(ROUGHNESS_FACTOR)) e.instance.setParameter(ROUGHNESS_FACTOR, v.roughness)
+            }
+        }
+    }
+
     /** Windows, signs and lamps: 0 = off (day), 1 = as authored (night). */
     fun setEmissive(weight: Float) {
         val w = weight.coerceIn(0f, 1f)
@@ -56,6 +76,8 @@ class MaterialController(engine: Engine, asset: FilamentAsset, table: GlbMateria
 
     private companion object {
         const val TAG = "MaterialController"
+        const val BASE_COLOR_FACTOR = "baseColorFactor"
+        const val ROUGHNESS_FACTOR = "roughnessFactor"
         const val EMISSIVE_FACTOR = "emissiveFactor"
     }
 }

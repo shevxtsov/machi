@@ -1,6 +1,12 @@
 package app.machi.render
 
+import kotlinx.serialization.json.double
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -46,12 +52,35 @@ class SceneAssetTest {
         assertTrue(String(bytes, 20, 4000).isNotEmpty())
     }
 
-    @Test fun hiddenNodesInM3() {
-        assertTrue(SceneNodes.hiddenInM3("SNOW_ROOF_1"))
-        assertTrue(SceneNodes.hiddenInM3("SNOW_GROUND_12"))
-        assertTrue(SceneNodes.hiddenInM3("FX_PRECIP_VOLUME"))
-        assertTrue(!SceneNodes.hiddenInM3("N_Roof_Palette"))
-        assertTrue(!SceneNodes.hiddenInM3(null))
+    @Test fun nodeConventions() {
+        assertTrue(SceneNodes.isSnowRoof("SNOW_ROOF_1"))
+        assertTrue(SceneNodes.isSnowGround("SNOW_GROUND_12"))
+        assertTrue(SceneNodes.isSnow("SNOW_GROUND_12"))
+        assertTrue(SceneNodes.isFx("FX_PRECIP_VOLUME"))
+        assertFalse(SceneNodes.isSnow("N_Roof_Palette"))
+        assertFalse(SceneNodes.isSnow(null))
+        assertFalse(SceneNodes.isFx(null))
+    }
+
+    @Test fun heavySnowCoversTheLots() {
+        // M4: SNOW_GROUND_* must read as "snow everywhere" from the camera: a sheet over the lots
+        // of every quarter plus banks along the kerbs (see make_test_scene.py snow_cover()).
+        val json = String(bytes, 20, java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(12))
+        val root = kotlinx.serialization.json.Json.parseToJsonElement(json).jsonObject
+        val nodes = root.getValue("nodes").jsonArray.map { it.jsonObject }
+        val accessors = root.getValue("accessors").jsonArray.map { it.jsonObject }
+        val meshes = root.getValue("meshes").jsonArray.map { it.jsonObject }
+        var area = 0.0
+        for (n in nodes) {
+            val name = n["name"]!!.jsonPrimitive.content
+            if (!name.startsWith("SNOW_GROUND_")) continue
+            val mesh = meshes[n["mesh"]!!.jsonPrimitive.int]
+            val pos = mesh.getValue("primitives").jsonArray[0].jsonObject.getValue("attributes").jsonObject.getValue("POSITION").jsonPrimitive.int
+            val min = accessors[pos].getValue("min").jsonArray.map { it.jsonPrimitive.double }
+            val max = accessors[pos].getValue("max").jsonArray.map { it.jsonPrimitive.double }
+            area += (max[0] - min[0]) * (max[2] - min[2])
+        }
+        assertTrue("snow footprint $area m²", area > 0.8 * 200.0 * 200.0)
     }
 
     @Test fun groupsByPrefixSakuraFirst() {

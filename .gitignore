@@ -25,3 +25,7 @@ captures/
 
 # Filament tool binaries are downloaded locally, not committed
 tools/filament/*/bin/
+
+# JVM crash dumps (Gradle daemon)
+hs_err_pid*.log
+replay_pid*.log

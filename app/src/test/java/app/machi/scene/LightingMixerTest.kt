@@ -73,8 +73,64 @@ class LightingMixerTest {
     }
 
     @Test fun overcastSwitchesShadowsOff() {
-        assertTrue(LightingMixer.mix(presets, PhaseBlend.pure(DayPhase.DAY), cloudCover = 85).shadows)
-        assertFalse(LightingMixer.mix(presets, PhaseBlend.pure(DayPhase.DAY), cloudCover = 86).shadows)
+        assertTrue(LightingMixer.mix(presets, PhaseBlend.pure(DayPhase.DAY), sky = SkyState(cloudiness = 0.85f)).shadows)
+        assertFalse(LightingMixer.mix(presets, PhaseBlend.pure(DayPhase.DAY), sky = SkyState(cloudiness = 0.86f)).shadows)
+    }
+
+    @Test fun cloudsWeakenTheSunFromOneToAThird() {
+        val clear = LightingMixer.mix(presets, PhaseBlend.pure(DayPhase.DAY))
+        val half = LightingMixer.mix(presets, PhaseBlend.pure(DayPhase.DAY), sky = SkyState(cloudiness = 0.5f))
+        val full = LightingMixer.mix(presets, PhaseBlend.pure(DayPhase.DAY), sky = SkyState(cloudiness = 1f))
+        assertEquals(100000.0, clear.sunLux, 1e-6)
+        assertEquals(100000.0 * 0.675, half.sunLux, 0.1)
+        assertEquals(100000.0 * 0.35, full.sunLux, 0.1)
+    }
+
+    @Test fun cloudsSwapClearIblForOvercastWithMatchedIntensity() {
+        val day = presets.getValue(DayPhase.DAY)
+        val partly = LightingMixer.mix(presets, PhaseBlend.pure(DayPhase.DAY), sky = SkyState(cloudiness = 0.49f))
+        val cloudy = LightingMixer.mix(presets, PhaseBlend.pure(DayPhase.DAY), sky = SkyState(cloudiness = 0.5f))
+        assertEquals("day_clear", partly.ibl)
+        assertEquals("day_overcast", cloudy.ibl)
+        // The overcast HDRI is brighter: its intensity is scaled down so the ambient level does not jump.
+        val ratio = cloudy.iblIntensity / partly.iblIntensity
+        assertEquals(LightingMixer.OVERCAST_IBL_SCALE * (1 + 0.25 * 0.5) / (1 + 0.25 * 0.49), ratio, 1e-6)
+        assertTrue(cloudy.iblIntensity < day.iblIntensity * 1.2)
+        // Night never swaps to a day set.
+        assertEquals("night", LightingMixer.mix(presets, PhaseBlend.pure(DayPhase.NIGHT), sky = SkyState(1f)).ibl)
+        assertEquals(setOf("night", "day_clear", "day_overcast"), LightingMixer.iblSets(presets))
+    }
+
+    @Test fun cloudsTurnTheBackgroundGrey() {
+        val p = presets.mapValues { (_, v) -> v.copy(background = Rgb(0.4f, 0.6f, 0.9f)) }
+        val clear = LightingMixer.mix(p, PhaseBlend.pure(DayPhase.DAY)).background
+        val cloudy = LightingMixer.mix(p, PhaseBlend.pure(DayPhase.DAY), sky = SkyState(cloudiness = 1f)).background
+        fun spread(c: Rgb) = maxOf(c.r, c.g, c.b) - minOf(c.r, c.g, c.b)
+        assertTrue(spread(cloudy) < spread(clear) * 0.5f)
+        assertEquals(clear.luminance(), cloudy.luminance(), 1e-4f) // greyer, not darker
+    }
+
+    @Test fun stormDarkensTheSkyWithoutFlashes() {
+        val rain = LightingMixer.mix(presets, PhaseBlend.pure(DayPhase.DAY), sky = SkyState(cloudiness = 1f))
+        val storm = LightingMixer.mix(presets, PhaseBlend.pure(DayPhase.DAY), sky = SkyState(cloudiness = 1f, storm = true))
+        assertEquals(rain.background.luminance() * LightingMixer.STORM_SKY, storm.background.luminance(), 1e-4f)
+        // Nothing else jumps: same sun, same exposure, no emissive or bloom.
+        assertEquals(rain.sunLux, storm.sunLux, 1e-9)
+        assertEquals(rain.ev100, storm.ev100, 1e-9)
+        assertEquals(0f, storm.bloom)
+        assertEquals(0f, storm.emissive)
+    }
+
+    @Test fun hazeAndFogUseTheCityDensities() {
+        val fog = FogConfig(hazeDensity = 0.003, fogDensity = 0.02, hazeMaxOpacity = 0.2f, fogMaxOpacity = 0.7f)
+        val none = LightingMixer.mix(presets, PhaseBlend.pure(DayPhase.DAY), fog = fog)
+        val haze = LightingMixer.mix(presets, PhaseBlend.pure(DayPhase.DAY), sky = SkyState(fog = FogLevel.HAZE), fog = fog)
+        val thick = LightingMixer.mix(presets, PhaseBlend.pure(DayPhase.DAY), sky = SkyState(fog = FogLevel.FOG), fog = fog)
+        assertEquals(0.0, none.fogDensity, 0.0)
+        assertEquals(0.003, haze.fogDensity, 0.0)
+        assertEquals(0.2f, haze.fogMaxOpacity)
+        assertEquals(0.02, thick.fogDensity, 0.0)
+        assertEquals(0.7f, thick.fogMaxOpacity)
     }
 
     @Test fun darkModeDimsTheDayButNotTheNight() {

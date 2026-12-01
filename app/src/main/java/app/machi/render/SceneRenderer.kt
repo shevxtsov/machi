@@ -9,6 +9,10 @@ import app.machi.city.CityRegistry
 import app.machi.scene.DayPhase
 import app.machi.scene.GradingSpec
 import app.machi.scene.Lighting
+import app.machi.scene.LightingMixer
+import app.machi.scene.SceneFrame
+import app.machi.scene.SceneState
+import app.machi.scene.SnowLevel
 import com.google.android.filament.Box
 import com.google.android.filament.Camera
 import com.google.android.filament.ColorGrading
@@ -43,6 +47,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /** Counters for the debug UI and for checking that the GPU idles between events. */
 data class RenderStats(
@@ -53,6 +58,8 @@ data class RenderStats(
     val loading: Boolean = false,
     val viewportWidth: Int = 0,
     val viewportHeight: Int = 0,
+    /** CPU time of the last frame (beginFrame → endFrame), ms. */
+    val lastFrameCpuMs: Float = 0f,
 )
 
 /**
@@ -62,7 +69,9 @@ data class RenderStats(
  * and Choreographer frames arrive there too. File IO happens on Dispatchers.IO.
  *
  * Static frames only (ON_DEMAND): a frame is drawn when something changes — surface, stable
- * area, lighting, end of loading. Post-processing follows the spec's table for static frames:
+ * area, scene state (weather, time of day), end of loading. Weather changes the scene only
+ * through material parameters, light, fog and by adding or removing the ready snow layers
+ * (SNOW_ROOF_*, SNOW_GROUND_*); geometry is never replaced. Post-processing follows the spec's table for static frames:
  * MSAA ×4, depth of field ("miniature" look, focused on the block centre), bloom only at
  * night (strength 0.15), AgX with a ColorGrading per preset, no SSAO/SSR, one shadow cascade
  * 1024² with PCF. Night lights are emissive materials, no point lights.
@@ -97,7 +106,7 @@ class SceneRenderer(
     /** Flat ambient term used until the KTX IBL sets are loaded. */
     private val fallbackIbl: IndirectLight = IndirectLight.Builder()
         .irradiance(1, floatArrayOf(0.78f, 0.82f, 0.9f))
-        .intensity(30_000f)
+        .intensity(FALLBACK_IBL_INTENSITY)
         .build(engine)
 
     /** Flat background colour (sun disc off); its colour is pre-compensated for AgX. */
@@ -106,6 +115,7 @@ class SceneRenderer(
     private val scope = MainScope()
     private val scheduler = FrameScheduler(clock, ::drawFrame)
     private val bloomOptions = View.BloomOptions()
+    private val fogOptions = View.FogOptions()
 
     private var swapChain: SwapChain? = null
     private var asset: FilamentAsset? = null
@@ -120,7 +130,20 @@ class SceneRenderer(
     private var viewportHeight = 0
     private var stableArea: PixelRect? = null
     private var lighting: Lighting? = null
+    private var sceneState: SceneState? = null
     private var destroyed = false
+
+    /** Snow layers of the loaded asset and how much of it is in the scene now. */
+    private var snowRoof = IntArray(0)
+    private var snowGround = IntArray(0)
+    private var snowShown = SnowLevel.NONE
+
+    /** For the fog: camera distance to the block centre and the block's horizontal radius. */
+    private var cameraDistance = 0.0
+    private var blockRadius = 0.0
+
+    /** Skybox colour actually set (after the AgX pre-compensation): the fog uses the same colour. */
+    private val skyboxColor = FloatArray(3)
 
     /**
      * Extra frames after a surface is created or resized. Some compositors drop the first
@@ -245,7 +268,9 @@ class SceneRenderer(
         _stats.value = _stats.value.copy(firstSceneFrameMs = null, loading = true)
         createGradings(city)
         lighting?.let(::applyLighting)
-        val iblNames = city.presets.values.map { it.ibl }.toSet() - iblLibrary.names
+        // Every set the lighting may pick, day_overcast included (clouds swap it in), is created
+        // here once: switching later never allocates.
+        val iblNames = LightingMixer.iblSets(city.presets) - iblLibrary.names
         loadJob = scope.launch {
             val glb = async(Dispatchers.IO) { readAsset(city.scenePath) }
             val ibls = withContext(Dispatchers.IO) {
@@ -293,10 +318,15 @@ class SceneRenderer(
         }
         resourceLoader.asyncBeginLoad(newAsset)
         newAsset.releaseSourceData()
-        // Snow layers (shown from M4) and the precipitation box (M5) stay out of the scene.
-        val visible = newAsset.entities.filterNot { SceneNodes.hiddenInM3(newAsset.getName(it)) }.toIntArray()
+        // Snow layers go in and out with the weather; the precipitation box (M5) is never drawn.
+        val names = newAsset.entities.associateWith { newAsset.getName(it) }
+        val visible = newAsset.entities.filter { e -> names[e].let { !SceneNodes.isSnow(it) && !SceneNodes.isFx(it) } }
+            .toIntArray()
+        snowRoof = newAsset.entities.filter { SceneNodes.isSnowRoof(names[it]) }.toIntArray()
+        snowGround = newAsset.entities.filter { SceneNodes.isSnowGround(names[it]) }.toIntArray()
+        snowShown = SnowLevel.NONE
         scene.addEntities(visible)
-        // gltfio leaves shadows off; the block casts and receives the sun's shadow.
+        // gltfio leaves shadows off; the block (snow included) casts and receives the sun's shadow.
         val rm = engine.renderableManager
         for (e in newAsset.renderableEntities) {
             val ri = rm.getInstance(e)
@@ -312,10 +342,17 @@ class SceneRenderer(
             Log.e(TAG, "Cannot read materials of $name", e)
             null
         }
+        // The camera fits the block without snow, so snow never moves the camera.
         fitPoints = meshBoxCorners(newAsset, visible.toHashSet())
         bounds = boundsOf(fitPoints)
-        Log.i(TAG, "Loaded $name: ${newAsset.entities.size} entities, ${visible.size} in scene, bounds=$bounds")
+        blockRadius = bounds?.let { sqrt(it.halfExtent.x * it.halfExtent.x + it.halfExtent.z * it.halfExtent.z) } ?: 0.0
+        Log.i(
+            TAG,
+            "Loaded $name: ${newAsset.entities.size} entities, ${visible.size} in scene, " +
+                "snow ${snowRoof.size}+${snowGround.size}, bounds=$bounds",
+        )
         lighting?.let(::applyLighting)
+        sceneState?.let(::applyState)
         updateCamera()
         requestFrame()
     }
@@ -328,6 +365,9 @@ class SceneRenderer(
         assetLoader.destroyAsset(old)
         asset = null
         materials = null
+        snowRoof = IntArray(0)
+        snowGround = IntArray(0)
+        snowShown = SnowLevel.NONE
         loading = false
         bounds = null
         fitPoints = emptyList()
@@ -376,18 +416,50 @@ class SceneRenderer(
 
     // ---- Lighting --------------------------------------------------------------------------
 
-    /** New time-of-day lighting. Ignored when nothing changed, so equal inputs cost no frame. */
-    fun setLighting(l: Lighting) {
-        if (destroyed || l == lighting) return
-        lighting = l
-        applyLighting(l)
+    /**
+     * New scene state and lighting. Ignored when nothing changed, so equal inputs cost no frame;
+     * otherwise exactly one frame is drawn (changes apply at once — smooth 3 s transitions
+     * arrive with the live mode in M5).
+     */
+    fun setFrame(frame: SceneFrame) {
+        if (destroyed) return
+        val lightingChanged = frame.lighting != lighting
+        val stateChanged = frame.state != sceneState
+        if (!lightingChanged && !stateChanged) return
+        if (lightingChanged) {
+            lighting = frame.lighting
+            applyLighting(frame.lighting)
+        }
+        if (stateChanged) {
+            sceneState = frame.state
+            applyState(frame.state)
+        }
         requestFrame()
+    }
+
+    private fun applyState(s: SceneState) {
+        materials?.apply(s)
+        setSnow(s.snow)
+    }
+
+    /** SNOW_ROOF_* for LIGHT, plus SNOW_GROUND_* for HEAVY: whole nodes go in or out of the Scene. */
+    private fun setSnow(level: SnowLevel) {
+        if (level == snowShown) return
+        val roofNow = level != SnowLevel.NONE
+        val groundNow = level == SnowLevel.HEAVY
+        val roofWas = snowShown != SnowLevel.NONE
+        val groundWas = snowShown == SnowLevel.HEAVY
+        if (roofNow != roofWas) if (roofNow) scene.addEntities(snowRoof) else scene.removeEntities(snowRoof)
+        if (groundNow != groundWas) if (groundNow) scene.addEntities(snowGround) else scene.removeEntities(snowGround)
+        snowShown = level
+        Log.d(TAG, "snow $level")
     }
 
     private fun applyLighting(l: Lighting) {
         // The Skybox is tone-mapped like the scene: feed it the colour AgX turns into the preset's.
         val bg = AgxInverse.skyboxColorFor(l.background.toArray())
         skybox.setColor(bg[0], bg[1], bg[2], 1f)
+        bg.copyInto(skyboxColor, endIndex = 3)
 
         val lm = engine.lightManager
         val sun = lm.getInstance(sunEntity)
@@ -410,6 +482,41 @@ class SceneRenderer(
             bloomOptions.strength = BLOOM_STRENGTH * l.bloom.coerceIn(0f, 1f)
             view.setBloomOptions(bloomOptions)
         }
+        applyFog()
+    }
+
+    /**
+     * Filament fog in the background colour. Like the flat Skybox colour, the fog colour is
+     * used as is (pre-exposed; only `fogColorFromIbl` would scale it by the IBL), so the fog
+     * gets exactly the Skybox colour and far parts of the block fade into the background.
+     * The fog starts in front of the block centre and is cut off behind the block, so the
+     * background itself is never fogged.
+     */
+    private fun applyFog() {
+        val l = lighting
+        if (l == null || l.fogDensity <= 0.0 || cameraDistance <= 0.0) {
+            if (fogOptions.enabled) {
+                fogOptions.enabled = false
+                view.setFogOptions(fogOptions)
+            }
+            return
+        }
+        fogOptions.color = skyboxColor.copyOf()
+        fogOptions.density = l.fogDensity.toFloat()
+        fogOptions.maximumOpacity = l.fogMaxOpacity
+        fogOptions.distance = (cameraDistance - blockRadius * FOG_START).coerceAtLeast(0.0).toFloat()
+        fogOptions.cutOffDistance = (cameraDistance + blockRadius * 2.0).toFloat()
+        fogOptions.height = 0f
+        fogOptions.heightFalloff = FOG_HEIGHT_FALLOFF
+        fogOptions.inScatteringSize = -1f
+        fogOptions.fogColorFromIbl = false
+        fogOptions.enabled = true
+        view.setFogOptions(fogOptions)
+        Log.d(
+            TAG,
+            "fog density=${fogOptions.density} max=${fogOptions.maximumOpacity} from=${fogOptions.distance} " +
+                "cut=${fogOptions.cutOffDistance} colour=${fogOptions.color.joinToString { "%.3f".format(it) }}",
+        )
     }
 
     /**
@@ -432,12 +539,14 @@ class SceneRenderer(
             resourceLoader.asyncUpdateLoad()
             if (resourceLoader.asyncGetLoadProgress() >= 1f) loading = false
         }
+        val started = System.nanoTime()
         if (!renderer.beginFrame(sc, frameTimeNanos)) {
             Log.d(TAG, "beginFrame skipped, retry on next vsync")
             return false
         }
         renderer.render(view)
         renderer.endFrame()
+        val cpuMs = (System.nanoTime() - started) / 1e6f
 
         val now = SystemClock.uptimeMillis()
         val s = _stats.value
@@ -450,6 +559,7 @@ class SceneRenderer(
             loading = !sceneReady,
             viewportWidth = viewportWidth,
             viewportHeight = viewportHeight,
+            lastFrameCpuMs = cpuMs,
         )
         if (settleFrames > 0) settleFrames--
         return !loading && settleFrames == 0
@@ -468,6 +578,8 @@ class SceneRenderer(
         camera.setShift(s.shiftNdcX * FILAMENT_SHIFT_SCALE, s.shiftNdcY * FILAMENT_SHIFT_SCALE)
         // Depth of field focuses on the block centre.
         camera.setFocusDistance(s.distance.toFloat())
+        cameraDistance = s.distance
+        applyFog()
     }
 
     private fun destroySwapChain() {
@@ -521,6 +633,15 @@ class SceneRenderer(
 
         /** Bloom at night (spec: strength 0.15). */
         const val BLOOM_STRENGTH = 0.15f
+
+        /** Flat ambient term until the KTX IBL sets are loaded. */
+        private const val FALLBACK_IBL_INTENSITY = 30_000f
+
+        /** Fog starts this share of the block radius in front of the block centre. */
+        private const val FOG_START = 0.8
+
+        /** Fog thins out with height (per metre): a little denser in the streets than at the roofs. */
+        private const val FOG_HEIGHT_FALLOFF = 0.004f
 
         /** Direction the light travels. Azimuth 0 = −Z ("north"), 90 = +X ("east"). */
         fun sunDirection(azimuthDeg: Double, elevationDeg: Double): FloatArray {

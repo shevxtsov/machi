@@ -10,12 +10,15 @@ import app.machi.data.diagnosticsDataStore
 import app.machi.data.location.LocationProvider
 import app.machi.data.location.weatherLocations
 import app.machi.data.settingsDataStore
+import app.machi.data.weather.DataStoreWeatherMemoryStore
 import app.machi.data.weather.OpenMeteoApi
 import app.machi.data.weather.WeatherCache
+import app.machi.data.weather.WeatherHistoryRepository
 import app.machi.data.weather.WeatherRepository
 import app.machi.data.weatherDataStore
-import app.machi.scene.Lighting
-import app.machi.scene.lightingFlow
+import app.machi.debug.DebugLab
+import app.machi.scene.SceneFrame
+import app.machi.scene.sceneFlow
 import app.machi.settings.DebugOverridesRepository
 import app.machi.settings.SettingsRepository
 import kotlinx.coroutines.CoroutineScope
@@ -25,6 +28,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 
@@ -63,11 +67,29 @@ class AppGraph(context: Context) {
         scope = scope,
     )
 
-    /** Time-of-day lighting for [city]: weather sun times, debug phase override, host dark theme. */
-    fun lighting(city: City, darkMode: Flow<Boolean>): Flow<Lighting> = lightingFlow(
-        presets = city.presets,
+    /** Snow hysteresis and the wet hold: history of real weather observations, persisted. */
+    val weatherHistory = WeatherHistoryRepository(
+        store = DataStoreWeatherMemoryStore(app.weatherDataStore),
         weather = weather.state,
-        phaseOverride = debug.overrides.map { it.phase },
+        thresholds = city.map { it.sceneConfig.thresholds },
+        scope = scope,
+    )
+
+    /** Debug overrides with their own weather history and "run all states" (idle in release). */
+    val debugLab = DebugLab(scope, debug.overrides, weather.state, city)
+
+    /**
+     * Static frames for [city]: weather and its history, time of day, debug overrides and the
+     * host dark theme → SceneState → lighting. Waits for the stored history, so snow lying
+     * before a restart is in the very first frame.
+     */
+    fun scene(city: City, darkMode: Flow<Boolean>): Flow<SceneFrame> = sceneFlow(
+        presets = city.presets,
+        config = city.sceneConfig,
+        cityCoordinates = city.coordinates,
+        weather = weather.state,
+        memory = weatherHistory.memory.filterNotNull(),
+        overrides = debugLab.sceneOverrides,
         darkMode = darkMode,
     )
 }

@@ -29,7 +29,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.machi.city.City
 import app.machi.render.PixelRect
 import app.machi.render.SceneRenderer
-import app.machi.scene.Lighting
+import app.machi.scene.SceneFrame
 import com.google.android.filament.android.UiHelper
 
 /** Fraction of the preview covered by the simulated card panel (left side in landscape, bottom in portrait). */
@@ -37,14 +37,14 @@ private const val PANEL_FRACTION = 0.4f
 
 /**
  * Phone preview: the same SceneRenderer as in the car, drawing into a SurfaceView, with the
- * same city and the same lighting flow (weather, time of day, debug overrides).
+ * same city and the same scene flow (weather and its history, time of day, debug overrides).
  * With [simulatePanel] a translucent box stands in for the Android Auto card panel and the
  * stable area passed to the renderer excludes it — the block must stay fully visible.
  */
 @Composable
 fun ScenePreview(
     city: City,
-    lighting: Lighting?,
+    frame: SceneFrame?,
     simulatePanel: Boolean,
     modifier: Modifier = Modifier,
     onRendererReady: (SceneRenderer) -> Unit = {},
@@ -71,7 +71,7 @@ fun ScenePreview(
     }
 
     LaunchedEffect(renderer, city) { renderer.loadCity(city) }
-    LaunchedEffect(renderer, lighting) { lighting?.let(renderer::setLighting) }
+    LaunchedEffect(renderer, frame) { frame?.let(renderer::setFrame) }
 
     val landscape = size.width > size.height
     LaunchedEffect(size, simulatePanel) {

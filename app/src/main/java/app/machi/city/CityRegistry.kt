@@ -5,9 +5,13 @@ import android.util.Log
 import app.machi.data.weather.Coordinates
 import app.machi.render.CameraSetup
 import app.machi.scene.DayPhase
+import app.machi.scene.FogConfig
+import app.machi.scene.FoliagePalette
 import app.machi.scene.GradingSpec
 import app.machi.scene.Rgb
+import app.machi.scene.SceneConfig
 import app.machi.scene.ScenePreset
+import app.machi.scene.SceneThresholds
 import java.io.FileNotFoundException
 
 /** A city ready for the app: names resolved for the UI language, presets parsed. */
@@ -22,6 +26,8 @@ data class City(
     val attribution: String?,
     val camera: CameraSetup,
     val presets: Map<DayPhase, ScenePreset>,
+    /** Weather → scene: thresholds, foliage palette, fog (city.json `thresholds`, `foliage`, `fog`). */
+    val sceneConfig: SceneConfig,
     /** Asset path of the city's LICENSES.md, if present. */
     val licensesPath: String?,
 )
@@ -91,6 +97,7 @@ class CityRegistry(
             attribution = m.scene.attribution,
             camera = CameraSetup(m.camera.fovDeg, m.camera.pitchDeg, m.camera.yawDeg, m.camera.distanceM, m.camera.margin),
             presets = presets,
+            sceneConfig = m.sceneConfig(),
             licensesPath = if (LICENSES in files) "$ROOT/$folder/$LICENSES" else null,
         )
     }
@@ -110,6 +117,19 @@ class CityRegistry(
         const val SHARED_LICENSES = "$ROOT/_shared/ibl/$LICENSES"
     }
 }
+
+internal fun CityManifest.sceneConfig() = SceneConfig(
+    thresholds = SceneThresholds(
+        snowOnC = thresholds.snowOnC,
+        snowHeavyC = thresholds.snowHeavyC,
+        snowOffC = thresholds.snowOffC,
+        snowOffHoldMin = thresholds.snowOffHoldMin,
+        wetHoldMin = thresholds.wetHoldMin,
+        hazeCloudPct = thresholds.hazeCloudPct,
+    ),
+    foliage = FoliagePalette.fromHex(foliage),
+    fog = FogConfig(fog.haze, fog.fog, fog.hazeMaxOpacity, fog.fogMaxOpacity),
+)
 
 internal fun PresetSpec.toPreset() = ScenePreset(
     sunAzimuthDeg = sunAzimuth,

@@ -35,6 +35,7 @@
     <string name="preview_frames">Кадров отрисовано: %1$d</string>
 
     <string name="tab_preview">Превью</string>
+    <string name="tab_debug">Отладка</string>
     <string name="tab_settings">Настройки</string>
     <string name="tab_diagnostics">Диагностика</string>
     <string name="tab_about">О приложении</string>

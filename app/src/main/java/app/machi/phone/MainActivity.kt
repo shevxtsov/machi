@@ -14,7 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
@@ -25,15 +25,18 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
+import app.machi.BuildConfig
 import app.machi.R
 import app.machi.appGraph
 
@@ -75,6 +78,7 @@ class MainActivity : ComponentActivity() {
 
 private enum class Tab(val titleRes: Int) {
     PREVIEW(R.string.tab_preview),
+    DEBUG(R.string.tab_debug),
     SETTINGS(R.string.tab_settings),
     DIAGNOSTICS(R.string.tab_diagnostics),
     ABOUT(R.string.tab_about),
@@ -83,11 +87,13 @@ private enum class Tab(val titleRes: Int) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MachiPhoneApp() {
+    // The debug tab (overrides, "run all states", FPS) exists only in debug builds.
+    val tabs = remember { Tab.entries.filter { BuildConfig.DEBUG || it != Tab.DEBUG } }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(Modifier.safeDrawingPadding()) {
-            PrimaryTabRow(selectedTabIndex = tab) {
-                Tab.entries.forEachIndexed { i, t ->
+            PrimaryScrollableTabRow(selectedTabIndex = tab, edgePadding = 0.dp) {
+                tabs.forEachIndexed { i, t ->
                     Tab(
                         selected = tab == i,
                         onClick = { tab = i },
@@ -95,8 +101,9 @@ private fun MachiPhoneApp() {
                     )
                 }
             }
-            when (Tab.entries[tab]) {
+            when (tabs[tab.coerceIn(0, tabs.lastIndex)]) {
                 Tab.PREVIEW -> PreviewScreen()
+                Tab.DEBUG -> DebugScreen()
                 Tab.SETTINGS -> SettingsScreen()
                 Tab.DIAGNOSTICS -> DiagnosticsScreen()
                 Tab.ABOUT -> AboutScreen()

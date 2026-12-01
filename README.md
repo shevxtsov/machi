@@ -14,7 +14,7 @@
 | M1 · Каркас Android Auto | код готов, тесты зелёные, превью на телефоне проверено; ждёт проверки в DHU |
 | M2 · Данные машины и погода | код готов, тесты зелёные, погода и кэш проверены на эмуляторе; ждёт проверки в DHU |
 | M3 · Сцена Осаки | код готов, тесты зелёные, превью и пять фаз суток проверены на эмуляторе; ждёт проверки в DHU |
-| M4 · Погода меняет сцену | — |
+| M4 · Погода меняет сцену | код готов, 161 тест зелёный, все строки «Погода → сцена» проверены в превью на эмуляторе; ждёт проверки в DHU |
 | M5 · Живой режим на стоянке | — |
 | M6 · Несколько городов | — |
 
@@ -64,10 +64,21 @@ tools/dhu/run_dhu.sh 1280x720     # также 800x480, 1920x1080, wide
 1. Сцена квартала появляется не позже чем через 3 с после открытия (в превью на телефоне —
    «первый кадр N мс»), квартал целиком виден в области, не закрытой карточками, при всех трёх
    разрешениях.
-2. На телефоне (debug-сборка): вкладка «Превью» → фаза «Ночь», «Рассвет», «День», «Золотой час»,
+2. На телефоне (debug-сборка): вкладка «Отладка» → «Время суток»: «Ночь», «Рассвет», «День», «Золотой час»,
    «Сумерки». Переопределение действует и в Android Auto: картинка в DHU должна совпасть с превью.
 3. `day` / `night` в консоли DHU: днём тёмная тема хоста даёт −1 EV и более тёмный фон.
 4. В простое кадры не рисуются (logcat `SceneRenderer: frame #…` молчит).
+
+Что проверить на M4:
+
+1. На телефоне (debug-сборка): вкладка «Отладка» → «Прогнать все состояния». Каждая строка
+   таблицы «Погода → сцена» держится 3 с, подпись шага — поверх картинки. Та же картинка должна
+   идти и в DHU: прогон живёт в общем для телефона и Android Auto процессе.
+2. Переопределения (код WMO, температура, облачность, дата, фаза) сохраняются и действуют в DHU.
+   Ручная проверка гистерезиса: температура 0 °C → снег на крышах; +0,5…+2,5 °C → снег лежит;
+   «+1 ч» три раза → снега нет.
+3. `day` / `night` в консоли DHU вместе со снегом, дождём и туманом: фон и туман одного цвета.
+4. Каждая смена состояния — ровно один кадр (`SceneRenderer: frame #…`), в простое — ни одного.
 
 ## Сцена и города
 
@@ -79,6 +90,25 @@ tools/dhu/run_dhu.sh 1280x720     # также 800x480, 1920x1080, wide
 городе сцены»), камера и пять пресетов времени суток (`NIGHT`, `DAWN`, `DAY`, `GOLDEN`, `DUSK`):
 солнце (азимут, высота, цвет, сила в люксах), набор IBL и его сила, цвет фона, экспозиция,
 цветокоррекция, подсветка, bloom, тени, поправка для тёмной темы. Числа подобраны на глаз в превью.
+
+Погода → сцена (M4) — тоже из `city.json`, все ключи необязательные (по умолчанию — значения
+постановки): `foliage` (листва по сезонам, сакура, иней), `fog` (плотность дымки и тумана на метр,
+`hazeMaxOpacity` / `fogMaxOpacity`), `thresholds` (`snowOnC`, `snowHeavyC`, `snowOffC`,
+`snowOffHoldMin`, `wetHoldMin`, `hazeCloudPct`).
+
+### Погода → сцена
+
+`SceneStateMapper` — чистая функция (погода, история погоды, время, координаты, настройки города,
+тёмная тема, отладка) → `SceneState`; `LightingMixer` превращает его вместе с пресетами в свет.
+Сцена меняется только параметрами: `baseColorFactor` листвы и сакуры, мокрые `M_Ground*` /
+`M_Road*` / `M_Roof*` (roughness × 0,4, не ниже 0,15; цвет × 0,8), изморозь на дорогах, рябь на
+`M_Water*` в дождь, подсветка `M_Emissive_*`, туман Filament цвета фона, сила солнца и набор IBL
+от облачности, тёмное небо в грозу. Снег — готовые узлы `SNOW_ROOF_*` (≤ 0 °C) и `SNOW_GROUND_*`
+(снегопад или ≤ −5 °C) добавляются в `Scene` или убираются из неё.
+
+Правила с памятью — `WeatherHistory`: снег уходит только после трёх часов подряд при ≥ +2 °C без
+снегопада (около нуля не мигает), «мокро» держится 30 мин после дождя. История хранится в
+DataStore и переживает перезапуск; отладка ведёт свою, отдельную историю.
 
 ### Тестовый квартал
 
@@ -94,7 +124,9 @@ python3 tools/scene/make_test_scene.py cube /tmp/test_cube.glb     # сцена 
 фонарями-тэтин и вывесками, дома с двускатными крышами, высотки, площадь со смотровой башней,
 канал с мостом, сакура, святилище с тории, столбы с проводами, торговые автоматы, велосипеды.
 45 тыс. треугольников (снег — 3,2 тыс.), 64 отрисовки, 15 материалов, 4,1 МБ; AO запечён в цвета вершин.
-Снежные узлы `SNOW_ROOF_*` / `SNOW_GROUND_*` и коробка `FX_PRECIP_VOLUME` в M3 в сцену не добавляются.
+Снег: `SNOW_ROOF_*` на всех крышах; `SNOW_GROUND_*` — белый покров дворов, тротуаров и площади,
+валы вдоль бордюров и пятна (так «снег везде» читается с высоты камеры). Коробка
+`FX_PRECIP_VOLUME` (осадки, M5) в сцену не добавляется.
 
 ### Скрипты Blender
 
@@ -124,16 +156,20 @@ app/src/main/java/app/machi/
                   Cards (набор карточек, троттлинг), CarSurfaceHost
   city/           CityRegistry (assets/cities/*/city.json), CityManifest, City
   data/car/       CarDataRepository, CarSnapshot, MotionDetector
-  data/weather/   WeatherRepository, OpenMeteoApi, WeatherCache, WeatherSchedule, WmoCode
+  data/weather/   WeatherRepository, OpenMeteoApi, WeatherCache, WeatherSchedule, WmoCode,
+                  WeatherHistoryRepository (история погоды для сцены, DataStore)
   data/location/  LocationProvider, weatherLocations
   data/diagnostics/ DiagnosticsStore, thermal status
-  scene/          DayPhase, TimeOfDay (фазы от восхода/заката), Lighting + LightingMixer
-                  (смешивание пресетов), lightingFlow (когда пересчитывать)
+  scene/          SceneState, SceneStateMapper, WeatherMemory + WeatherHistory (снег, «мокро»),
+                  SeasonPalette, SceneConfig (пороги, листва, туман), DayPhase, TimeOfDay,
+                  Lighting + LightingMixer (пресеты + погода), sceneFlow (когда пересчитывать)
   settings/       SettingsRepository, DebugOverrides (DataStore)
-  render/         SceneRenderer (Filament), CameraRig, FrameScheduler, IblLibrary,
-                  MaterialController, GlbMaterials, AgxInverse, Colors
-  phone/          MainActivity, PreviewScreen, ScenePreview, SettingsScreen,
-                  DiagnosticsScreen, AboutScreen (Compose)
+  debug/          DebugLab (переопределения → своя погода и история, часы отладки, прогон),
+                  DebugScenarios (строки таблицы «Погода → сцена»), DebugWeather
+  render/         SceneRenderer (Filament, снег, туман), CameraRig, FrameScheduler, IblLibrary,
+                  MaterialController + MaterialLook, GlbMaterials, AgxInverse, Colors, ThermalLevel
+  phone/          MainActivity, PreviewScreen, DebugScreen (только debug), ScenePreview,
+                  SceneStateText, SettingsScreen, DiagnosticsScreen, AboutScreen (Compose)
 app/src/main/assets/cities/
   _shared/ibl/    day_clear_ibl.ktx, day_overcast_ibl.ktx, night_ibl.ktx, LICENSES.md
   _template/      шаблон папки города

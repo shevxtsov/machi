@@ -56,6 +56,26 @@ class CityRegistryTest {
         }
     }
 
+    @Test fun weatherSettingsComeFromCityJson() {
+        val c = registry.resolve(null).sceneConfig
+        assertEquals(0.0, c.thresholds.snowOnC, 0.0)
+        assertEquals(-5.0, c.thresholds.snowHeavyC, 0.0)
+        assertEquals(2.0, c.thresholds.snowOffC, 0.0)
+        assertEquals(180, c.thresholds.snowOffHoldMin)
+        assertEquals(30, c.thresholds.wetHoldMin)
+        assertEquals(0.008, c.fog.fogDensity, 0.0)
+        assertTrue(c.fog.hazeDensity < c.fog.fogDensity)
+        assertTrue(c.fog.hazeMaxOpacity < c.fog.fogMaxOpacity)
+        assertEquals(app.machi.scene.Rgb.fromHex("#F4B6C8"), c.foliage.sakura)
+    }
+
+    @Test fun missingWeatherKeysFallBackToTheSpec() {
+        val osaka = File(assets, "cities/osaka/city.json").readText()
+        val bare = osaka.substring(0, osaka.indexOf(",\n  \"foliage\"")) + "\n}"
+        val c = CityRegistry(MapAssets(mapOf("cities/osaka/city.json" to bare)), language = "ru").resolve(null).sceneConfig
+        assertEquals(app.machi.scene.SceneConfig(), c)
+    }
+
     @Test fun templateIsAValidManifest() {
         val m = CityManifest.parse(File(assets, "cities/_template/city.json").readText())
         assertEquals(DayPhase.entries.map { it.name }.toSet(), m.presets.keys)

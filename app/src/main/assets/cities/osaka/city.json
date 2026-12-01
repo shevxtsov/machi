@@ -41,6 +41,7 @@
   },
   "foliage": { "winter": "#7A8B5C", "spring": "#9CCB6A", "summer": "#4F8A3A",
                "autumnEarly": "#B8B04A", "autumnLate": "#B5432C", "sakura": "#F4B6C8", "frost": "#DDE6EE" },
-  "fog": { "haze": 0.002, "fog": 0.01 },
-  "thresholds": { "snowOnC": 0, "snowHeavyC": -5, "snowOffC": 2, "wetHoldMin": 30 }
+  "fog": { "haze": 0.002, "fog": 0.008, "hazeMaxOpacity": 0.22, "fogMaxOpacity": 0.7 },
+  "thresholds": { "snowOnC": 0, "snowHeavyC": -5, "snowOffC": 2, "snowOffHoldMin": 180,
+                  "wetHoldMin": 30, "hazeCloudPct": 80 }
 }

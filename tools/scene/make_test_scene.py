@@ -12,10 +12,12 @@ Usage:
 
 Scenes:
     cube     M1: one cube on a plinth (surface, camera and stable area checks).
-    quarter  M3: a ~200 x 200 m stylised Osaka block on a plinth: roads, a canal,
+    quarter  M3/M4: a ~200 x 200 m stylised Osaka block on a plinth: roads, a canal,
              buildings of different heights with roofs, trees and sakura, lit
              windows, signs, lamps and lanterns, an observation tower, and snow
-             layers (hidden by the app until M4).
+             layers: SNOW_ROOF_* on every roof (light snow) and SNOW_GROUND_*
+             (heavy snow: white lots and sidewalks, banks along the kerbs,
+             patches), shown by the app according to the weather.
 
 Units are metres, Y is up (glTF), the origin is the centre of the block at
 ground level. Colours come from a small palette; baked ambient occlusion is a
@@ -1007,6 +1009,29 @@ class Quarter:
             ring.append((x + rr * math.cos(a), z + rr * math.sin(a) * 0.8))
         mesh.prism(ring, y, y + 0.08, WHITE)
 
+    def snow_cover(self):
+        """Heavy snow (M4): a thin white sheet over every lot (sidewalks, yards, plaza, lanes)
+        and snow banks along the kerbs, while the middle of the roads stays clear asphalt.
+        Buildings stand on the same lots and simply hide the sheet under them."""
+        y = GROUND_Y + 0.035
+        inset = 0.35  # keep the kerb line visible
+        for group, (x0, z0, x1, z1) in [("NW", (-100, -88, -5, -7)), ("NE", (5, -88, 100, -7)),
+                                        ("W", (-100, 7, -5, 100)), ("E", (5, 7, 100, 100))]:
+            self.sground(group).quad_on("+y", x0 + inset, x1 - inset, z0 + inset, z1 - inset, y, WHITE)
+        # Far bank and the embankment parapet along the canal.
+        c = self.sground("CANAL")
+        c.quad_on("+y", -100, 100, -99.9, -98.6, GROUND_Y + 0.62, WHITE)
+        c.quad_on("+y", -100, -6.2, -88.55, -88.05, GROUND_Y + 0.73, WHITE)
+        c.quad_on("+y", 6.2, 100, -88.55, -88.05, GROUND_Y + 0.73, WHITE)
+        # Banks of ploughed snow along the kerbs (avenue along X, cross street along Z).
+        yb = 0.045
+        for (a, b) in [(-100, -5.2), (5.2, 100)]:
+            self.sground("NW" if a < 0 else "NE").quad_on("+y", a, b, -7.0, -5.5, yb, WHITE)
+            self.sground("W" if a < 0 else "E").quad_on("+y", a, b, 5.5, 7.0, yb, WHITE)
+        for (z0, z1, north) in [(-88, -7.2, True), (7.2, 100, False)]:
+            self.sground("NW" if north else "W").quad_on("+y", -5.0, -3.9, z0, z1, yb, WHITE)
+            self.sground("NE" if north else "E").quad_on("+y", 3.9, 5.0, z0, z1, yb, WHITE)
+
     def build(self):
         self.plinth()
         self.north_west()
@@ -1015,6 +1040,7 @@ class Quarter:
         self.south("E")
         self.shrine()
         if self.with_snow:
+            self.snow_cover()
             sg = self.sground("CANAL")
             for x in (-80, -50, -20, 25, 55, 85):
                 self.snow_patch(sg, x + self.rnd.uniform(-3, 3), -83.5, self.rnd.uniform(1.6, 2.6))
