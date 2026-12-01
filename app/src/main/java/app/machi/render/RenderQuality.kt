@@ -6,11 +6,13 @@ package app.machi.render
  *
  * | | static | animated |
  * |---|---|---|
- * | anti-aliasing | MSAA ×4 (HOT: FXAA) | MSAA ×4, WARM: FXAA |
- * | depth of field | on | off (faded out over 3 s) |
+ * | anti-aliasing | MSAA ×4 (HOT: FXAA) | FXAA |
+ * | depth of field | on, if the city's camera sets `focusM` | off (faded out over 3 s) |
  * | bloom (night) | full resolution | reduced resolution; WARM: none |
  * | dynamic resolution | off (HOT: fixed 0.75) | 0.6–1.0; WARM: 0.5–0.8 |
  *
+ * The animation uses FXAA, not the spec's MSAA ×4: with MSAA the rain streaks in front of the
+ * buildings left dark, colour-fringed specks (seen once the camera came close; FXAA has none).
  * WARM affects only the animation: static frames are rare, so they keep the static quality.
  * HOT and BATTERY never animate; HOT renders its static frames at 0.75 with FXAA.
  */
@@ -37,7 +39,7 @@ data class RenderQuality(
                 dynamicResolution = true, minScale = 0.5f, maxScale = 0.8f,
             )
             mode == FrameMode.ANIMATED -> RenderQuality(
-                msaa = true, fxaa = false, depthOfField = false, bloom = true, bloomResolution = BLOOM_REDUCED,
+                msaa = false, fxaa = true, depthOfField = false, bloom = true, bloomResolution = BLOOM_REDUCED,
                 dynamicResolution = true, minScale = 0.6f, maxScale = 1.0f,
             )
             level == ThermalLevel.HOT -> RenderQuality(

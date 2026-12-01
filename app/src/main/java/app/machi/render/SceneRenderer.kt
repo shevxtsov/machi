@@ -50,7 +50,6 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import kotlin.math.sqrt
 
 /** Counters for the debug UI and for checking that the GPU idles between events. */
 data class RenderStats(
@@ -82,9 +81,14 @@ data class RenderStats(
  * Two frame modes ([setLive]):
  * - ON_DEMAND (default, always while driving): a frame is drawn only when something changes —
  *   surface, stable area, scene state (weather, time of day), end of loading — and every change
- *   applies at once. Post-processing per the spec's static column: MSAA ×4, depth of field
- *   ("miniature", focused on the block centre), bloom only at night (strength 0.15), AgX with a
- *   ColorGrading per preset, no SSAO/SSR, one shadow cascade 1024² with PCF.
+ *   applies at once. Post-processing per the spec's static column: MSAA ×4, bloom only at night
+ *   (strength 0.15), AgX with a ColorGrading per preset, no SSAO/SSR, one shadow cascade 1024²
+ *   with PCF and LiSPSM. Depth of field only if the city's camera sets `focusM` (Osaka's
+ *   street-level view does not).
+ *
+ * The camera stands where city.json puts it, a few storeys up in the street ([CameraRig]); the
+ * view is framed into the stable area by the lens alone. In debug builds the phone preview can
+ * override it ([setCameraOverride]).
  * - ANIMATED (parked, M5): 30 fps (20 when warm). Rain and snow particles, swaying trees, and
  *   every change of the scene moves there over 3 s — light, materials, snow settling or melting
  *   in patches, particles fading in and out. DOF fades out, bloom runs at a reduced resolution, dynamic
@@ -112,7 +116,7 @@ class SceneRenderer(
     private val view = engine.createView()
     private val entityManager = EntityManager.get()
     private val cameraEntity = entityManager.create()
-    private val camera: Camera = engine.createCamera(cameraEntity)
+    private val filamentCamera: Camera = engine.createCamera(cameraEntity)
     private val sunEntity = entityManager.create()
     private val materialProvider = UbershaderProvider(engine)
     private val assetLoader = AssetLoader(engine, materialProvider, entityManager)
@@ -139,11 +143,15 @@ class SceneRenderer(
     private val bloomOptions = View.BloomOptions()
     private val fogOptions = View.FogOptions()
     private val dofOptions = View.DepthOfFieldOptions().apply {
-        enabled = true
+        enabled = false
         cocScale = DOF_COC_SCALE
         filter = View.DepthOfFieldOptions.Filter.MEDIAN
+        // Half resolution: at full resolution the first frame on a software GPU took ~1 s longer.
         nativeResolution = false
     }
+
+    /** The city's camera asks for depth of field (city.json `camera.focusM` > 0). */
+    private var dofWanted = false
     private val msaaOptions = View.MultiSampleAntiAliasingOptions()
     private val dynResOptions = View.DynamicResolutionOptions()
     private val frameRateOptions = Renderer.FrameRateOptions()
@@ -158,8 +166,10 @@ class SceneRenderer(
     private var loading = false
     private var loadStartedAt = 0L
     private var cameraSetup = CameraSetup()
+
+    /** Debug camera from the phone preview (debug builds only); null = the city's camera. */
+    private var cameraOverride: CameraSetup? = null
     private var bounds: SceneBounds? = null
-    private var fitPoints: List<Vec3> = emptyList()
     private var viewportWidth = 0
     private var viewportHeight = 0
     private var stableArea: PixelRect? = null
@@ -203,9 +213,9 @@ class SceneRenderer(
     private var windowSkipped = 0
     private var windowVsyncStart = 0L
 
-    /** For the fog: camera distance to the block centre and the block's horizontal radius. */
-    private var cameraDistance = 0.0
-    private var blockRadius = 0.0
+    /** For the fog: where the composition's subject is (the focus distance) and the far plane. */
+    private var focusDistance = 0.0
+    private var farDistance = 0.0
 
     /** Skybox colour actually set (after the AgX pre-compensation): the fog uses the same colour. */
     private val skyboxColor = FloatArray(3)
@@ -227,7 +237,7 @@ class SceneRenderer(
 
     init {
         view.setScene(scene)
-        view.setCamera(camera)
+        view.setCamera(filamentCamera)
         view.setColorGrading(defaultGrading)
         view.setShadowType(View.ShadowType.PCF)
         view.setAmbientOcclusionOptions(View.AmbientOcclusionOptions().apply { enabled = false })
@@ -247,9 +257,12 @@ class SceneRenderer(
                 LightManager.ShadowOptions().apply {
                     mapSize = 1024
                     shadowCascades = 1
-                    // LiSPSM is tuned by near/far hints of 1–100 m; the camera stands ~500 m away,
-                    // so a plain orthographic map over the block works better.
-                    lispsm = false
+                    // The camera stands a few storeys up in the street: LiSPSM spends the map's
+                    // texels near the eye (the shrine, the trees), the far skyline gets fewer.
+                    lispsm = true
+                    shadowNearHint = SHADOW_NEAR_HINT
+                    shadowFarHint = SHADOW_FAR_HINT
+                    shadowFar = SHADOW_FAR
                 },
             )
             .build(engine, sunEntity)
@@ -288,13 +301,27 @@ class SceneRenderer(
         destroySwapChain()
     }
 
-    /** Area not covered by the card panel; the block is fitted and centred into it. */
+    /** Area not covered by the card panel; the city's view is framed into it. */
     fun setStableArea(area: PixelRect?) {
         if (destroyed || area == stableArea) return
         stableArea = area
         updateCamera()
         requestFrame()
     }
+
+    /**
+     * Debug camera (the phone preview's gestures, debug builds only): replaces the city's camera
+     * until set back to null. Each change is one frame; nothing is drawn while it stays put.
+     */
+    fun setCameraOverride(setup: CameraSetup?) {
+        if (destroyed || setup == cameraOverride) return
+        cameraOverride = setup
+        updateCamera()
+        requestFrame()
+    }
+
+    /** The camera in use: the debug one, or the city's. */
+    val camera: CameraSetup get() = cameraOverride ?: cameraSetup
 
     fun setVisibleArea(area: PixelRect?) {
         visibleArea = area
@@ -490,10 +517,8 @@ class SceneRenderer(
             table = table,
         )
         materials = table?.let { MaterialController(engine, newAsset, it) }
-        // The camera fits the block without snow, so snow never moves the camera.
-        fitPoints = meshBoxCorners(newAsset, visible.toHashSet())
-        bounds = boundsOf(fitPoints)
-        blockRadius = bounds?.let { sqrt(it.halfExtent.x * it.halfExtent.x + it.halfExtent.z * it.halfExtent.z) } ?: 0.0
+        // Bounds of what is drawn (snow and FX boxes aside): they set the far plane.
+        bounds = boundsOf(meshBoxCorners(newAsset, visible.toHashSet()))
         setPrecipVolume(newAsset, names)
         Log.i(
             TAG,
@@ -542,10 +567,9 @@ class SceneRenderer(
         materials = null
         loading = false
         bounds = null
-        fitPoints = emptyList()
     }
 
-    /** World-space corners of each visible renderable's box: a close silhouette for fitting. */
+    /** World-space corners of each visible renderable's box. */
     private fun meshBoxCorners(a: FilamentAsset, visible: Set<Int>): List<Vec3> {
         val rm = engine.renderableManager
         val tm = engine.transformManager
@@ -671,7 +695,7 @@ class SceneRenderer(
     }
 
     private fun applyDof() {
-        val w = dofWeight.eased
+        val w = if (dofWanted) dofWeight.eased else 0f
         val on = w > 0.001f
         if (on == dofOptions.enabled && dofOptions.cocScale == DOF_COC_SCALE * w) return
         dofOptions.enabled = on
@@ -682,13 +706,13 @@ class SceneRenderer(
     /**
      * Filament fog in the background colour. Like the flat Skybox colour, the fog colour is
      * used as is (pre-exposed; only `fogColorFromIbl` would scale it by the IBL), so the fog
-     * gets exactly the Skybox colour and far parts of the block fade into the background.
-     * The fog starts in front of the block centre and is cut off behind the block, so the
-     * background itself is never fogged.
+     * gets exactly the Skybox colour and the far streets and the skyline fade into the sky.
+     * The fog starts some way in front of the composition's subject (the street right under
+     * the window stays clear) and is cut off at the far plane, so the background is untouched.
      */
     private fun applyFog(quiet: Boolean = false) {
         val l = shownLighting
-        if (l == null || l.fogDensity <= 0.0 || cameraDistance <= 0.0) {
+        if (l == null || l.fogDensity <= 0.0 || focusDistance <= 0.0) {
             if (fogOptions.enabled) {
                 fogOptions.enabled = false
                 view.setFogOptions(fogOptions)
@@ -699,8 +723,8 @@ class SceneRenderer(
         fogOptions.color = fogColor
         fogOptions.density = l.fogDensity.toFloat()
         fogOptions.maximumOpacity = l.fogMaxOpacity
-        fogOptions.distance = (cameraDistance - blockRadius * FOG_START).coerceAtLeast(0.0).toFloat()
-        fogOptions.cutOffDistance = (cameraDistance + blockRadius * 2.0).toFloat()
+        fogOptions.distance = (focusDistance * FOG_START).toFloat()
+        fogOptions.cutOffDistance = farDistance.toFloat()
         fogOptions.height = 0f
         fogOptions.heightFalloff = FOG_HEIGHT_FALLOFF
         fogOptions.inScatteringSize = -1f
@@ -722,7 +746,7 @@ class SceneRenderer(
      */
     private fun applyExposure(ev100: Double) {
         val shutter = (APERTURE.toDouble().pow(2) / 2.0.pow(ev100)).toFloat()
-        camera.setExposure(APERTURE, shutter, 100f)
+        filamentCamera.setExposure(APERTURE, shutter, 100f)
     }
 
     // ---- Frame ---------------------------------------------------------------------------
@@ -885,18 +909,21 @@ class SceneRenderer(
 
     private fun updateCamera() {
         if (viewportWidth == 0 || viewportHeight == 0) return
-        val s = CameraRig.solve(cameraSetup, bounds, viewportWidth, viewportHeight, stableArea, fitPoints)
-        camera.setProjection(s.fovDeg, s.aspect, s.near, s.far, Camera.Fov.VERTICAL)
-        camera.lookAt(
+        val s = CameraRig.solve(camera, viewportWidth, viewportHeight, stableArea, bounds)
+        filamentCamera.setProjection(s.fovDeg, s.aspect, s.near, s.far, Camera.Fov.VERTICAL)
+        filamentCamera.lookAt(
             s.eye.x, s.eye.y, s.eye.z,
             s.target.x, s.target.y, s.target.z,
             s.up.x, s.up.y, s.up.z,
         )
         // Filament's shift is expressed in viewport fractions and doubled internally into NDC.
-        camera.setShift(s.shiftNdcX * FILAMENT_SHIFT_SCALE, s.shiftNdcY * FILAMENT_SHIFT_SCALE)
-        // Depth of field focuses on the block centre.
-        camera.setFocusDistance(s.distance.toFloat())
-        cameraDistance = s.distance
+        filamentCamera.setShift(s.shiftNdcX * FILAMENT_SHIFT_SCALE, s.shiftNdcY * FILAMENT_SHIFT_SCALE)
+        // Depth of field only when the city asks for it: sharp at its `focusM`.
+        filamentCamera.setFocusDistance(s.focusDistance.toFloat())
+        focusDistance = s.focusDistance
+        farDistance = s.far
+        dofWanted = s.depthOfField
+        applyDof()
         applyFog()
     }
 
@@ -949,8 +976,12 @@ class SceneRenderer(
         /** Fixed f-number: depth of field depends on it, exposure is set by the shutter. */
         private const val APERTURE = 2.8f
 
-        /** Depth-of-field strength for the "miniature" look (tuned on the preview). */
-        private const val DOF_COC_SCALE = 400f
+        /**
+         * Depth of field of a static frame, for a city whose camera sets `focusM`. The camera used
+         * to stand ~450 m away with 400 here; at a ~45 m focus the same blur needs ~8× less, and
+         * this is gentler still. Osaka's street-level view goes without (OPEN_QUESTIONS, camera).
+         */
+        private const val DOF_COC_SCALE = 12f
 
         /** Bloom at night (spec: strength 0.15). */
         const val BLOOM_STRENGTH = 0.15f
@@ -958,8 +989,13 @@ class SceneRenderer(
         /** Flat ambient term until the KTX IBL sets are loaded. */
         private const val FALLBACK_IBL_INTENSITY = 30_000f
 
-        /** Fog starts this share of the block radius in front of the block centre. */
-        private const val FOG_START = 0.8
+        /** Fog starts at this share of the focus distance: the street under the window stays clear. */
+        private const val FOG_START = 0.5
+
+        /** LiSPSM hints and the shadow reach, m: crisp shadows from the shrine to the avenue. */
+        private const val SHADOW_NEAR_HINT = 15f
+        private const val SHADOW_FAR_HINT = 160f
+        private const val SHADOW_FAR = 300f
 
         /** Fog thins out with height (per metre): a little denser in the streets than at the roofs. */
         private const val FOG_HEIGHT_FALLOFF = 0.004f

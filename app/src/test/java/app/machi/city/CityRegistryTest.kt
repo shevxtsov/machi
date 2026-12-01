@@ -8,6 +8,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlinx.serialization.json.jsonObject
 import java.io.File
 
 /** Runs against the real assets folder, so a broken city.json fails the build. */
@@ -35,8 +36,12 @@ class CityRegistryTest {
         assertEquals(Coordinates(34.652, 135.506), osaka.coordinates)
         assertEquals("cities/osaka/scene.glb", osaka.scenePath)
         assertEquals("cities/osaka/LICENSES.md", osaka.licensesPath)
-        assertEquals(22.0, osaka.camera.fovDeg, 0.0)
-        assertEquals(0.08, osaka.camera.margin, 0.0)
+        // A window two or three storeys up in front of the shrine, looking north-west.
+        assertEquals(104.0, osaka.camera.x, 0.0)
+        assertEquals(124.0, osaka.camera.z, 0.0)
+        assertTrue(osaka.camera.heightM in 8.0..10.0)
+        assertEquals(-24.0, osaka.camera.yawDeg, 0.0)
+        assertEquals(38.0, osaka.camera.fovDeg, 0.0)
     }
 
     @Test fun everyPhaseHasAPresetAndItsIblExists() {
@@ -63,7 +68,7 @@ class CityRegistryTest {
         assertEquals(2.0, c.thresholds.snowOffC, 0.0)
         assertEquals(180, c.thresholds.snowOffHoldMin)
         assertEquals(30, c.thresholds.wetHoldMin)
-        assertEquals(0.008, c.fog.fogDensity, 0.0)
+        assertEquals(0.01, c.fog.fogDensity, 0.0)
         assertTrue(c.fog.hazeDensity < c.fog.fogDensity)
         assertTrue(c.fog.hazeMaxOpacity < c.fog.fogMaxOpacity)
         assertEquals(app.machi.scene.Rgb.fromHex("#F4B6C8"), c.foliage.sakura)
@@ -74,6 +79,24 @@ class CityRegistryTest {
         val bare = osaka.substring(0, osaka.indexOf(",\n  \"foliage\"")) + "\n}"
         val c = CityRegistry(MapAssets(mapOf("cities/osaka/city.json" to bare)), language = "ru").resolve(null).sceneConfig
         assertEquals(app.machi.scene.SceneConfig(), c)
+    }
+
+    @Test fun cameraCopiedFromThePreviewIsValidCityJson() {
+        // "Скопировать в city.json" in the debug preview must paste back into city.json as is.
+        val camera = registry.resolve(null).camera
+        val pasted = kotlinx.serialization.json.Json.parseToJsonElement("{" + camera.toCityJson() + "}")
+        val spec = CityManifest.json.decodeFromJsonElement(CameraSpec.serializer(), pasted.jsonObject.getValue("camera"))
+        assertEquals(camera, spec.toSetup())
+        val odd = camera.copy(x = 12.345, yawDeg = -29.96, pitchDeg = 0.04)
+        assertTrue(odd.toCityJson(), odd.toCityJson().contains("\"position\": [12.3, 124]"))
+        assertTrue(odd.toCityJson(), odd.toCityJson().contains("\"yawDeg\": -30,") && odd.toCityJson().contains("\"pitchDeg\": 0,"))
+    }
+
+    @Test fun cameraNeedsAPositionOnTheGround() {
+        val osaka = File(assets, "cities/osaka/city.json").readText()
+        val bad = osaka.replace(Regex("\"position\": \\[[^]]*]"), "\"position\": [1, 2, 3]")
+        assertTrue(bad != osaka)
+        assertTrue(CityRegistry(MapAssets(mapOf("cities/osaka/city.json" to bad)), language = "ru").cities.isEmpty())
     }
 
     @Test fun templateIsAValidManifest() {

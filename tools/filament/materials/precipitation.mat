@@ -7,14 +7,18 @@
 // the app wraps `time` at WRAP seconds nothing jumps. Quads face the camera: rain streaks
 // stay vertical, snow flakes are round billboards that drift sideways.
 //
-// Unlit, premultiplied alpha, no depth writes. Drops fade in at the top and out at the
-// bottom of the box, and `intensity` fades the whole layer: nothing ever pops or flashes.
+// Unlit, additive, no depth writes. Drops fade in at the top and out at the
+// bottom of the box, near the lens and far away (`distanceFade`), and `intensity` fades the
+// whole layer: nothing ever pops or flashes.
 // Compile with tools/filament/build_materials.sh (matc 1.81.0, the library's version).
 
 material {
     name : machi_precipitation,
     shadingModel : unlit,
-    blending : transparent,
+    // Added on top of the scene: a drop can only lighten what is behind it. Blended "over" with a
+    // colour taken from the sky it turned dark (and fringed by AgX) over sunlit facades, which
+    // are brighter than the sky before tone mapping — only visible now that the camera is close.
+    blending : add,
     transparency : default,
     depthWrite : false,
     culling : none,
@@ -36,7 +40,9 @@ material {
         // Rain streak width and length, metres.
         { type : float2, name : rainSize },
         // Snow flake diameter and sideways drift, metres.
-        { type : float2, name : snowSize }
+        { type : float2, name : snowSize },
+        // Distance from the eye, metres: fade in between x and y, fade out between z and w.
+        { type : float4, name : distanceFade }
     ],
     variables : [ quad ],
     variantFilter : [ skinning, shadowReceiver, vsm, ssr, stereo ]
@@ -73,6 +79,11 @@ vertex {
         material.worldPosition = centre;
 
         float edges = smoothstep(0.0, 0.08, h) * (1.0 - smoothstep(0.86, 1.0, h));
+        // Thinner than a pixel far away they only speckle the skyline; right at the lens they are
+        // huge: both ends fade out.
+        vec4 fade = materialParams.distanceFade;
+        float dist = length(centre.xyz - getWorldCameraPosition());
+        edges *= smoothstep(fade.x, fade.y, dist) * (1.0 - smoothstep(fade.z, fade.w, dist));
         float shown = 1.0 - step(materialParams.density, fract(c.z * 7.31 + c.w * 3.17));
         material.quad = vec4(corner, edges * shown * materialParams.intensity, snow);
     }

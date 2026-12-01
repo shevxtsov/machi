@@ -7,7 +7,7 @@
     "lat": 0.0, "lon": 0.0,
     "attribution": "Источник 3D-данных (если есть)"
   },
-  "camera": { "fovDeg": 22, "pitchDeg": 38, "yawDeg": 45, "distanceM": 420, "margin": 0.08 },
+  "camera": { "position": [0, 60], "heightM": 9, "yawDeg": 0, "pitchDeg": 2, "fovDeg": 40, "minAspect": 1, "focusM": 0 },
   "presets": {
     "NIGHT":  { "sunAzimuth": 200, "sunElevation": 35, "sunColor": "#9FB4FF", "sunIntensity": 300,
                 "ibl": "night", "iblIntensity": 1500, "background": "#141A2E", "ev": 10.0,
@@ -24,7 +24,7 @@
   },
   "foliage": { "winter": "#7A8B5C", "spring": "#9CCB6A", "summer": "#4F8A3A",
                "autumnEarly": "#B8B04A", "autumnLate": "#B5432C", "sakura": "#F4B6C8", "frost": "#DDE6EE" },
-  "fog": { "haze": 0.002, "fog": 0.008, "hazeMaxOpacity": 0.22, "fogMaxOpacity": 0.7 },
+  "fog": { "haze": 0.002, "fog": 0.01, "hazeMaxOpacity": 0.22, "fogMaxOpacity": 0.78 },
   "thresholds": { "snowOnC": 0, "snowHeavyC": -5, "snowOffC": 2, "snowOffHoldMin": 180,
                   "wetHoldMin": 30, "hazeCloudPct": 80 }
 }

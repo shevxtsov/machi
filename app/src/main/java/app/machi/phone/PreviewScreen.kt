@@ -1,10 +1,22 @@
 package app.machi.phone
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Build
+import android.widget.Toast
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -12,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -19,20 +32,30 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.machi.BuildConfig
 import app.machi.R
 import app.machi.appGraph
 import app.machi.car.CardFormatter
+import app.machi.debug.CameraMoves
+import app.machi.render.CameraSetup
 import app.machi.render.RenderStats
 import app.machi.render.SceneRenderer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flowOf
+import java.util.Locale
 
-/** The scene with the current weather, and its SceneState as text. Debug overrides live on their own tab. */
+/**
+ * The scene with the current weather, and its SceneState as text. Debug overrides live on their
+ * own tab. The preview can take the shape of a car screen (with its card panel). In debug builds
+ * the camera follows gestures and its pose can be copied into city.json.
+ */
 @Composable
 fun PreviewScreen() {
-    val graph = LocalContext.current.appGraph
+    val context = LocalContext.current
+    val graph = context.appGraph
     var simulatePanel by remember { mutableStateOf(true) }
+    var surface by rememberSaveable { mutableStateOf(PreviewSurface.PHONE) }
     var renderer by remember { mutableStateOf<SceneRenderer?>(null) }
     val city by graph.city.collectAsStateWithLifecycle()
     // Phone preview has no host theme: dark mode off, as in DHU's day mode.
@@ -42,6 +65,8 @@ fun PreviewScreen() {
     val stats by (renderer?.stats ?: EMPTY_STATS).collectAsStateWithLifecycle()
     val weather by graph.weather.state.collectAsStateWithLifecycle()
     val weatherStatus by graph.weather.status.collectAsStateWithLifecycle()
+    val debugPoses by graph.debugCamera.poses.collectAsStateWithLifecycle()
+    val debugCamera = debugPoses[city.id]
 
     Column {
         ScenePreview(
@@ -49,9 +74,14 @@ fun PreviewScreen() {
             frame = frame,
             simulatePanel = simulatePanel,
             modifier = Modifier.fillMaxWidth().weight(1f),
+            surface = surface,
+            cameraGestures = BuildConfig.DEBUG,
             onRendererReady = { renderer = it },
         )
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(
+            Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
             Text(city.sceneTitle, style = MaterialTheme.typography.titleMedium)
             Text(
                 "Погода: " + CardFormatter.weather(weather, System.currentTimeMillis()) +
@@ -75,6 +105,20 @@ fun PreviewScreen() {
                 Switch(checked = simulatePanel, onCheckedChange = { simulatePanel = it })
                 Text(stringResource(R.string.preview_simulate_panel), Modifier.padding(start = 12.dp))
             }
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PreviewSurface.entries.forEach { s ->
+                    FilterChip(selected = s == surface, onClick = { surface = s }, label = { Text(s.label) })
+                }
+            }
+            if (BuildConfig.DEBUG) {
+                DebugCameraControls(
+                    camera = debugCamera ?: city.camera,
+                    tuned = debugCamera != null,
+                    onRaise = { steps -> graph.debugCamera.set(city.id, CameraMoves.raise(debugCamera ?: city.camera, steps)) },
+                    onReset = { graph.debugCamera.reset(city.id) },
+                    onCopy = { copyToClipboard(context, (debugCamera ?: city.camera).toCityJson()) },
+                )
+            }
             Text(
                 stringResource(R.string.preview_frames, stats.framesDrawn) +
                     "  ·  ${stats.viewportWidth}×${stats.viewportHeight}" +
@@ -83,6 +127,50 @@ fun PreviewScreen() {
                 maxLines = 1,
             )
         }
+    }
+}
+
+/**
+ * The debug camera (debug builds): its pose in city.json terms, height buttons, reset, and a copy
+ * of the `camera` object for city.json. The gestures themselves are on the preview.
+ */
+@Composable
+private fun DebugCameraControls(
+    camera: CameraSetup,
+    tuned: Boolean,
+    onRaise: (Int) -> Unit,
+    onReset: () -> Unit,
+    onCopy: () -> Unit,
+) {
+    Text(
+        (if (tuned) "Камера (отладка, жесты): " else "Камера из city.json: ") +
+            String.format(
+                Locale.US,
+                "x %.1f · z %.1f · высота %.1f м · поворот %.1f° · наклон %.1f° · угол %.1f°",
+                camera.x, camera.z, camera.heightM, camera.yawDeg, camera.pitchDeg, camera.fovDeg,
+            ),
+        style = MaterialTheme.typography.bodySmall,
+        color = if (tuned) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+    )
+    Text(
+        "Один палец — осмотреться, два — идти, щипок — приблизить",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = { onRaise(-1) }) { Text("Ниже") }
+        OutlinedButton(onClick = { onRaise(1) }) { Text("Выше") }
+        OutlinedButton(onClick = onReset, enabled = tuned) { Text("Сбросить камеру") }
+        Button(onClick = onCopy) { Text("Скопировать в city.json") }
+    }
+}
+
+private fun copyToClipboard(context: Context, text: String) {
+    val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return
+    clipboard.setPrimaryClip(ClipData.newPlainText("city.json camera", text))
+    // Android 13+ confirms a copy itself.
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+        Toast.makeText(context, "Скопировано: $text", Toast.LENGTH_LONG).show()
     }
 }
 

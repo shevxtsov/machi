@@ -64,7 +64,7 @@ class SceneAssetTest {
 
     @Test fun heavySnowCoversTheLots() {
         // M4: SNOW_GROUND_* must read as "snow everywhere" from the camera: a sheet over the lots
-        // of every quarter plus banks along the kerbs (see make_test_scene.py snow_cover()).
+        // of every block left on the tile plus banks along the kerbs (see make_test_scene.py snow_cover()).
         val json = String(bytes, 20, java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(12))
         val root = kotlinx.serialization.json.Json.parseToJsonElement(json).jsonObject
         val nodes = root.getValue("nodes").jsonArray.map { it.jsonObject }
@@ -80,7 +80,8 @@ class SceneAssetTest {
             val max = accessors[pos].getValue("max").jsonArray.map { it.jsonPrimitive.double }
             area += (max[0] - min[0]) * (max[2] - min[2])
         }
-        assertTrue("snow footprint $area m²", area > 0.8 * 200.0 * 200.0)
+        // The tile is cut to what the camera sees (~32 000 m², about 24 000 m² of it lots and sidewalks).
+        assertTrue("snow footprint $area m²", area > 20_000.0)
     }
 
     @Test fun groupsByPrefixSakuraFirst() {
@@ -111,8 +112,22 @@ class SceneAssetTest {
         assertNull(fx["mesh"])
         val scale = fx.getValue("scale").jsonArray.map { it.jsonPrimitive.double }
         val t = fx.getValue("translation").jsonArray.map { it.jsonPrimitive.double }
-        assertTrue("covers the block", scale[0] >= 90 && scale[2] >= 90)
-        assertTrue("from the ground up", t[1] - scale[1] <= 0.5 && t[1] + scale[1] >= 40)
+        // The ~120 m in front of the street-level camera, turned about Y only (rain stays vertical).
+        assertTrue("in front of the camera", scale[0] >= 30 && scale[2] >= 40)
+        assertTrue("from the ground up", t[1] - scale[1] <= 0.5 && t[1] + scale[1] >= 25)
+        val q = fx.getValue("rotation").jsonArray.map { it.jsonPrimitive.double }
+        assertEquals(0.0, q[0], 1e-9)
+        assertEquals(0.0, q[2], 1e-9)
+        assertEquals(1.0, q[1] * q[1] + q[3] * q[3], 1e-6)
+        // The camera of city.json looks through it: the box contains a point 40 m along the view.
+        val camera = app.machi.city.CityManifest.parse(File("src/main/assets/cities/osaka/city.json").readText()).camera
+        val yaw = Math.toRadians(camera.yawDeg)
+        val px = camera.position[0] + Math.sin(yaw) * 40 - t[0]
+        val pz = camera.position[1] - Math.cos(yaw) * 40 - t[2]
+        val a = 2 * Math.atan2(q[1], q[3])
+        val lx = Math.cos(a) * px - Math.sin(a) * pz
+        val lz = Math.sin(a) * px + Math.cos(a) * pz
+        assertTrue("($lx, $lz)", Math.abs(lx) <= scale[0] && Math.abs(lz) <= scale[2])
         // The foliage material multiplies vertex colours (baked AO) only where COLOR_0 exists.
         val foliage = table.nodeMaterials.filterValues { names -> names.any { it?.startsWith("M_Foliage") == true } }
         assertTrue(foliage.isNotEmpty())

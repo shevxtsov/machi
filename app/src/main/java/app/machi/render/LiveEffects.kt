@@ -141,8 +141,11 @@ class FoliageMaterials(private val engine: Engine, private val material: Materia
     companion object {
         private const val TAG = "FoliageMaterials"
 
-        /** Largest offset of the crown tops, metres ("лёгкое покачивание"). */
-        const val SWAY_METERS = 0.6f
+        /**
+         * Largest offset of the crown tops, metres ("лёгкое покачивание"): the trees of the shrine
+         * are 25–45 m from the camera, where 0.15 m is about 4 px on a 1280×720 car screen.
+         */
+        const val SWAY_METERS = 0.15f
     }
 }
 
@@ -185,6 +188,7 @@ class PrecipitationLayer(private val engine: Engine, material: Material, mesh: P
         instance.setParameter("density", 1f)
         instance.setParameter("rainSize", PrecipLook.RAIN_SIZE[0], PrecipLook.RAIN_SIZE[1])
         instance.setParameter("snowSize", PrecipLook.SNOW_SIZE[0], PrecipLook.SNOW_SIZE[1])
+        PrecipLook.DISTANCE_FADE.let { instance.setParameter("distanceFade", it[0], it[1], it[2], it[3]) }
         instance.setParameter("rainColor", 0.5f, 0.5f, 0.5f)
         instance.setParameter("snowColor", 0.9f, 0.9f, 0.9f)
 

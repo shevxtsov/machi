@@ -28,9 +28,11 @@ class LiveRenderingTest {
         assertEquals(q, RenderQuality.of(FrameMode.ON_DEMAND, ThermalLevel.BATTERY))
     }
 
-    @Test fun animatedHasNoDofReducedBloomAndDynamicResolution() {
+    @Test fun animatedHasFxaaNoDofReducedBloomAndDynamicResolution() {
         val q = RenderQuality.of(FrameMode.ANIMATED, ThermalLevel.NORMAL)
-        assertTrue(q.msaa)
+        // FXAA: MSAA left dark specks where rain streaks cross the buildings.
+        assertFalse(q.msaa)
+        assertTrue(q.fxaa)
         assertFalse(q.depthOfField)
         assertTrue(q.bloom)
         assertTrue(q.bloomResolution < RenderQuality.BLOOM_FULL)
@@ -173,9 +175,10 @@ class LiveRenderingTest {
 
     // ---- Precipitation mesh ----
 
-    @Test fun precipMeshIsHundredsOfQuadsInOneBuffer() {
+    @Test fun precipMeshIsThousandsOfQuadsInOneBuffer() {
         val m = PrecipMesh.build()
-        assertTrue(m.count in 200..999)
+        // A street-level camera: thousands of drops in the volume in front of it, 16-bit indices.
+        assertTrue(m.count in 2000..16_383)
         assertEquals(m.count * 4, m.vertexCount)
         assertEquals(m.count * 4 * 3, m.positions.size)
         assertEquals(m.count * 4 * 2, m.corners.size)
@@ -195,8 +198,8 @@ class LiveRenderingTest {
             assertEquals(snow, Math.round(snow).toFloat())
             val rainFall = PrecipMesh.WRAP_SECONDS / rain
             val snowFall = PrecipMesh.WRAP_SECONDS / snow
-            assertTrue("rain $rainFall s", rainFall in 1.7f..2.7f)
-            assertTrue("snow $snowFall s", snowFall in 25f..41f)
+            assertTrue("rain $rainFall s", rainFall in PrecipMesh.RAIN_FALL_MIN_S - 0.1f..PrecipMesh.RAIN_FALL_MAX_S + 0.1f)
+            assertTrue("snow $snowFall s", snowFall in PrecipMesh.SNOW_FALL_MIN_S - 1f..PrecipMesh.SNOW_FALL_MAX_S + 1f)
             assertTrue(m.custom[v * 4 + 2] in 0f..1f)
         }
         // All four corners of a quad share the drop's data.
@@ -212,7 +215,8 @@ class LiveRenderingTest {
         val day = floatArrayOf(0.6f, 0.75f, 0.9f)
         assertTrue(PrecipLook.snowColor(night).all { it < 0.2f })
         assertTrue(PrecipLook.snowColor(day).all { it > 0.8f })
-        assertTrue("dim at night", PrecipLook.rainColor(night).all { it < 0.1f })
-        assertTrue(PrecipLook.rainColor(day).zip(day.toList()).all { (r, b) -> r >= b })
+        assertTrue("dim at night", PrecipLook.rainColor(night).all { it < 0.05f })
+        // Additive: a streak adds a fraction of the sky's light, so it is soft but always lighter.
+        assertTrue(PrecipLook.rainColor(day).zip(day.toList()).all { (r, b) -> r > 0.3f * b && r < 0.7f * b })
     }
 }

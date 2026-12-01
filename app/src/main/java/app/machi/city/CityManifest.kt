@@ -38,13 +38,22 @@ data class SceneSpec(
     val attribution: String? = null,
 )
 
+/**
+ * The view (see [app.machi.render.CameraSetup]): the eye stands at `position` = [x, z] (metres,
+ * scene coordinates: x east, z south) `heightM` above the ground and looks along the heading
+ * `yawDeg` (0 = north, 90 = east), `pitchDeg` below the horizon. `fovDeg` is the vertical angle
+ * that always fits into the part of the screen the card panel leaves free, at least `minAspect`
+ * times as wide; `focusM` > 0 turns on the depth of field of static frames, sharp at that distance.
+ */
 @Serializable
 data class CameraSpec(
-    val fovDeg: Double = 22.0,
-    val pitchDeg: Double = 38.0,
-    val yawDeg: Double = 45.0,
-    val distanceM: Double = 420.0,
-    val margin: Double = 0.08,
+    val position: List<Double> = listOf(0.0, 60.0),
+    val heightM: Double = 9.0,
+    val yawDeg: Double = 0.0,
+    val pitchDeg: Double = 2.0,
+    val fovDeg: Double = 40.0,
+    val minAspect: Double = 1.0,
+    val focusM: Double = 0.0,
 )
 
 @Serializable

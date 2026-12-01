@@ -26,14 +26,17 @@ class PrecipMesh private constructor(
         /** The shader's WRAP: the app wraps the animation clock at this many seconds. */
         const val WRAP_SECONDS = 480f
 
-        /** "Сотни квадратов": enough to read as rain from the camera, one draw call. */
-        const val DEFAULT_COUNT = 800
+        /**
+         * Quads in the volume, one draw call. The camera stands in the street now, so the volume
+         * is the ~120 m in front of it and needs a few thousand drops to read as rain near the eye.
+         */
+        const val DEFAULT_COUNT = 4000
 
-        /** Seconds per fall through the whole volume (≈64 m in the test block). */
-        const val RAIN_FALL_MIN_S = 1.8f
-        const val RAIN_FALL_MAX_S = 2.6f
-        const val SNOW_FALL_MIN_S = 26f
-        const val SNOW_FALL_MAX_S = 40f
+        /** Seconds per fall through the whole volume (32 m in the test quarter): rain ~8 m/s, snow ~1 m/s. */
+        const val RAIN_FALL_MIN_S = 3.4f
+        const val RAIN_FALL_MAX_S = 4.4f
+        const val SNOW_FALL_MIN_S = 24f
+        const val SNOW_FALL_MAX_S = 36f
 
         private val CORNERS = floatArrayOf(-1f, -1f, 1f, -1f, 1f, 1f, -1f, 1f)
 
@@ -84,27 +87,39 @@ class PrecipMesh private constructor(
 }
 
 /**
- * Colours of the particles (pure). The material is unlit and its colour pre-exposed, like the
- * flat Skybox colour, so the particles are derived from the background actually set: rain a
- * little lighter than the sky behind it, snow near-white by day and dimmed at night — never
- * brighter than the scene around it.
+ * Colours of the particles (pure). The material is unlit, additive and its colour pre-exposed,
+ * like the flat Skybox colour, so the particles are derived from the background actually set:
+ * rain adds about half the sky's light, snow near-white by day and dimmed at night — a drop
+ * only ever lightens the scene a little and never flashes.
  */
 object PrecipLook {
     /**
-     * Rain streak width and length, metres. Stylised for the camera ~500 m away: about 2 × 20 px
-     * on a 1280×720 car screen (real drops would be invisible at that distance).
+     * Rain streak width and length, metres: a streak 30 m away is about 2 × 35 px on a 1280×720
+     * car screen, one at the far end of the volume a hair-thin 10 px.
      */
-    val RAIN_SIZE = floatArrayOf(0.7f, 6.5f)
+    val RAIN_SIZE = floatArrayOf(0.06f, 1.1f)
 
-    /** Snow flake diameter and sideways drift, metres (a flake is about 4 px on the car screen). */
-    val SNOW_SIZE = floatArrayOf(1.3f, 1.2f)
+    /** Snow flake diameter and sideways drift, metres (a flake 30 m away is about 10 px). */
+    val SNOW_SIZE = floatArrayOf(0.3f, 0.6f)
 
-    /** Lighter than the sky behind it, so streaks read over roofs and streets; dim at night. */
+    /**
+     * Distance from the eye, metres: drops fade in between the first two values and out between
+     * the last two. Beyond ~100 m a streak is thinner than a pixel and only speckles the skyline;
+     * within ~12 m of the lens it would cross half the screen.
+     */
+    val DISTANCE_FADE = floatArrayOf(10f, 18f, 65f, 110f)
+
+    /**
+     * Light a streak adds to what is behind it (the layer is additive): about half the sky's,
+     * so streaks read over the street, the trees and the sky and stay soft over sunlit walls; dim
+     * at night.
+     */
     fun rainColor(skybox: FloatArray): FloatArray {
-        val lift = 0.12f * (luminance(skybox) * 5f).coerceIn(0.35f, 1f)
-        return FloatArray(3) { (skybox[it] * 1.2f + lift).coerceAtMost(1f) }
+        val lift = 0.05f * (luminance(skybox) * 5f).coerceIn(0.35f, 1f)
+        return FloatArray(3) { (skybox[it] * 0.5f + lift).coerceAtMost(1f) }
     }
 
+    /** Light a flake adds: near-white by day (flakes read as white dots), dim at night. */
     fun snowColor(skybox: FloatArray): FloatArray {
         val k = (luminance(skybox) * 2.2f + 0.08f).coerceIn(0.12f, 0.95f)
         return floatArrayOf(0.97f * k, 0.98f * k, 1.0f * k)

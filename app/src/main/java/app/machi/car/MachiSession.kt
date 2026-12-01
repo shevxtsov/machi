@@ -94,6 +94,10 @@ class MachiSession : Session() {
             override fun onStop(owner: LifecycleOwner) = liveMode.setVisible(false)
         })
         lifecycleScope.launch {
+            // The debug camera tuned on the phone (debug builds only), so DHU shows the same view.
+            graph.debugCamera.pose(city.id).collect(sceneRenderer::setCameraOverride)
+        }
+        lifecycleScope.launch {
             // The scene follows weather, time of day, debug overrides and the host theme while visible.
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 graph.scene(city, darkMode).collect {

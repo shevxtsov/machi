@@ -49,8 +49,9 @@ fragment {
         float covered = 1.0;
         if (materialParams.coverage < 1.0) {
             vec2 p = getUserWorldPosition().xz;
-            // Patches of a few metres with finer edges; 0..1, spread out to use the whole range.
-            float n = valueNoise(p * 0.22) * 0.7 + valueNoise(p * 0.9) * 0.3;
+            // Patches of ~3 m with finer edges (the camera stands 20–60 m from the snow it sees);
+            // 0..1, spread out to use the whole range.
+            float n = valueNoise(p * 0.33) * 0.7 + valueNoise(p * 1.3) * 0.3;
             n = clamp((n - 0.2) / 0.6, 0.0, 1.0);
             covered = step(n, materialParams.coverage * 1.02 - 0.01);
         }

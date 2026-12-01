@@ -9,15 +9,22 @@ Usage:
     python3 tools/scene/make_test_scene.py cube    out.glb
     python3 tools/scene/make_test_scene.py quarter app/src/main/assets/cities/osaka/scene.glb
     python3 tools/scene/make_test_scene.py quarter out.glb --no-snow   # input for snow_caps.py
+    python3 tools/scene/make_test_scene.py quarter out.glb --no-snow --split out.json
 
 Scenes:
     cube     M1: one cube on a plinth (surface, camera and stable area checks).
-    quarter  M3/M4: a ~200 x 200 m stylised Osaka block on a plinth: roads, a canal,
-             buildings of different heights with roofs, trees and sakura, lit
-             windows, signs, lamps and lanterns, an observation tower, and snow
-             layers: SNOW_ROOF_* on every roof (light snow) and SNOW_GROUND_*
-             (heavy snow: white lots and sidewalks, banks along the kerbs,
-             patches), shown by the app according to the weather.
+    quarter  A stylised Osaka block on a plinth, cut to what the city.json camera sees
+             (an eye ~9.5 m up at the south-east corner, looking north-west): the shrine
+             in front (torii, hall, stone lanterns, pond, sakura and a big old tree),
+             the shopping street and low houses, the avenue, offices and an
+             observation tower behind; streets along the shrine under the camera.
+             Snow layers: SNOW_ROOF_* on every roof (light snow) and SNOW_GROUND_*
+             (heavy snow: white lots and sidewalks, banks along the kerbs, patches),
+             shown by the app according to the weather; FX_PRECIP_VOLUME in front of
+             the camera.
+             --no-snow   without the snow layers (input for snow_caps.py)
+             --split F   one node set per element (I<n>_*) and their boxes in JSON F,
+                         for checking what the camera sees
 
 Units are metres, Y is up (glTF), the origin is the centre of the block at
 ground level. Colours come from a small palette; baked ambient occlusion is a
@@ -248,11 +255,12 @@ def octagon(cx, cz, r, phase=math.pi / 8):
 class EmptyNode:
     """A node without geometry, e.g. FX_PRECIP_VOLUME (a unit cube scaled to half extents)."""
 
-    def __init__(self, name, translation, scale, extras=None):
+    def __init__(self, name, translation, scale, extras=None, rotation=None):
         self.name = name
         self.translation = translation
         self.scale = scale
         self.extras = extras
+        self.rotation = rotation
 
 
 def write_glb(path, materials, meshes, empties=()):
@@ -306,6 +314,8 @@ def write_glb(path, materials, meshes, empties=()):
 
     for e in empties:
         node = {"name": e.name, "translation": list(e.translation), "scale": list(e.scale)}
+        if e.rotation:
+            node["rotation"] = list(e.rotation)
         if e.extras:
             node["extras"] = e.extras
         nodes.append(node)
@@ -443,11 +453,37 @@ LANTERN = "#C8322B"
 FLOOR = 3.2
 GROUND_Y = 0.15  # top of the blocks (sidewalks are a kerb above the asphalt at 0)
 
+# The tile, cut to what the camera sees (it looks from the south-east corner at ~9 m toward
+# the north-west). The south-west quarter and the canal strip in the north were never in view
+# and are gone; two streets along the shrine corner keep the bottom of the frame on the tile.
+NORTH, SOUTH, EAST = -86.0, 114.0, 118.0
+FRONT_X0 = 20.0  # where the street in front of the shrine begins (wide screens see far to the left)
+TILE = [(-100, NORTH, 100, 7), (-5, 7, 100, 100), (FRONT_X0, 100, EAST, SOUTH), (100, NORTH, EAST, 100)]
+
+
+def element(fn):
+    """Marks a scene element (a building, a tree, a lamp...). With --split every element gets
+    its own nodes (I<n>_<material>), so a visibility pass can tell which ones the camera sees."""
+    def wrapper(self, *args, **kwargs):
+        if not self.split or self.tag is not None:
+            return fn(self, *args, **kwargs)
+        self.tag = "I%04d" % len(self.elements)
+        self.elements[self.tag] = {"kind": fn.__name__, "group": args[0] if args and isinstance(args[0], str) else None}
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            self.tag = None
+    return wrapper
+
 
 class Quarter:
-    def __init__(self, seed, snow):
+    def __init__(self, seed, snow, split=False):
+        self.seed = seed
         self.rnd = random.Random(seed)
         self.with_snow = snow
+        self.split = split
+        self.tag = None
+        self.elements = {}
         self.meshes = {}
         self.snow_roof = {}
         self.snow_ground = {}
@@ -455,7 +491,9 @@ class Quarter:
     # Meshes are grouped per area and material: few draw calls, but tight boxes for camera fitting.
     # Small details (lit windows, signs, lamps, trees) are grouped per region to save draws.
     def m(self, group, material):
-        if material.startswith("M_Emissive_") or material.startswith("M_Foliage_"):
+        if self.split and self.tag is not None:
+            group = self.tag
+        elif material.startswith("M_Emissive_") or material.startswith("M_Foliage_"):
             group = _region(group)
         key = (group, material)
         if key not in self.meshes:
@@ -473,35 +511,39 @@ class Quarter:
             self.snow_ground[group] = Mesh("SNOW_GROUND_%d" % (len(self.snow_ground) + 1), M_SNOW)
         return self.snow_ground[group]
 
-    # ------------------------------------------------------------ plinth, roads, canal
+    # ------------------------------------------------------------ plinth and roads
 
     def plinth(self):
+        """The cut "tile" (gravel under the paving, soil below), only where the camera looks:
+        the north half, the south-east quarter and the streets in front of the shrine."""
         b = self.m("BASE", M_BASE)
-        # Cut "tile": gravel under the paving, soil below. Canal bed at the back.
-        b.box(-100, -1.6, -88, 100, -0.3, 100, GRAVEL)
-        b.box(-100, -8, -88, 100, -1.6, 100, SOIL)
-        b.box(-100, -8, -98, 100, -6, -88, SOIL)
-        b.box(-100, -8, -100, 100, -1.6, -98, SOIL)
-        b.box(-100, -1.6, -100, 100, -0.3, -98, GRAVEL)
+        for (x0, z0, x1, z1) in TILE:
+            b.box(x0, -1.6, z0, x1, -0.3, z1, GRAVEL)
+            b.box(x0, -8, z0, x1, -1.6, z1, SOIL)
 
         g = self.m("GROUND", M_GROUND)
-        g.box(-100, -0.3, -100, 100, GROUND_Y, -98, STONE)  # far bank
         r = self.m("ROADS", M_ROAD)
-        # Avenue along X (14 m) and a cross street along Z (10 m).
+        # Avenue along X (14 m), the cross street along Z (10 m), and the two streets that run
+        # along the shrine corner (7 m) under the camera.
         r.box(-100, -0.3, -7, 100, 0, 7, ASPHALT)
-        r.box(-5, -0.3, -88, 5, 0, -7, ASPHALT)
+        r.box(-5, -0.3, NORTH, 5, 0, -7, ASPHALT)
+        r.box(107, -0.3, -7, EAST, 0, 7, ASPHALT)
         r.box(-5, -0.3, 7, 5, 0, 100, ASPHALT)
+        r.box(FRONT_X0, -0.3, 100, 107, 0, 107, ASPHALT)
+        r.box(100, -0.3, NORTH, 107, 0, 100, ASPHALT)
         # Kerb-high blocks: sidewalks and lots.
-        for (x0, z0, x1, z1) in [(-100, -88, -5, -7), (5, -88, 100, -7), (-100, 7, -5, 100), (5, 7, 100, 100)]:
+        for (x0, z0, x1, z1) in [(-100, NORTH, -5, -7), (5, NORTH, 100, -7), (5, 7, 100, 100),
+                                 (FRONT_X0, 107, EAST, SOUTH), (107, 7, EAST, 107), (107, NORTH, EAST, -7)]:
             g.box(x0, -0.3, z0, x1, GROUND_Y, z1, PAVING)
         # Sidewalk bands (a lighter strip along the roads), slightly above the lot paving.
         y = GROUND_Y + 0.01
-        for (x0, z0, x1, z1) in [(-100, -10, -5, -7), (5, -10, 100, -7), (-100, 7, -5, 10), (5, 7, 100, 10),
-                                 (-8, -88, -5, -10), (5, -88, 8, -10), (-8, 10, -5, 100), (5, 10, 8, 100),
-                                 (-100, -88, -8, -80), (8, -88, 100, -80)]:
+        for (x0, z0, x1, z1) in [(-100, -10, -5, -7), (5, -10, 100, -7), (5, 7, 100, 10),
+                                 (-8, NORTH, -5, -10), (5, NORTH, 8, -10), (5, 10, 8, 100),
+                                 (-100, NORTH, -8, NORTH + 6), (8, NORTH, 100, NORTH + 6),
+                                 (FRONT_X0, 97.5, 100, 100), (97.5, -7, 100, 97.5), (97.5, NORTH, 100, -7),
+                                 (FRONT_X0, 107, EAST, 110), (107, 7, 110, 107), (107, NORTH, 110, -7)]:
             g.quad_on("+y", x0, x1, z0, z1, y, SIDEWALK)
         self.markings()
-        self.canal()
 
     def markings(self):
         r = self.m("ROADS", M_ROAD)
@@ -514,7 +556,7 @@ class Quarter:
         for zz in (-6.6, 6.4):
             for (a, b) in [(-100, -13), (11, 100)]:
                 r.quad_on("+y", a, b, zz, zz + 0.2, y, MARKING)  # edge lines
-        z = -86.0
+        z = NORTH + 2.0
         while z < 98:
             if not -16 < z < 13:
                 r.quad_on("+y", -0.1, 0.1, z, z + 3.0, y, MARKING)
@@ -528,53 +570,50 @@ class Quarter:
             xx = -4.4 + i * 1.9
             r.quad_on("+y", xx, xx + 0.95, -12.5, -9.5, y, MARKING)
             r.quad_on("+y", xx, xx + 0.95, 9.5, 12.5, y, MARKING)
-
-    def canal(self):
-        w = self.m("CANAL", M_WATER)
-        w.box(-100, -6, -98, 100, -1.0, -88, WHITE)
-        g = self.m("CANAL", M_GROUND)
-        g.box(-100, -1.0, -88.6, 100, GROUND_Y + 0.7, -88, STONE)  # embankment wall + parapet
-        g.box(-100, GROUND_Y, -98.5, 100, GROUND_Y + 0.6, -98, STONE)
-        # Arched-looking bridge on the cross street: deck, vermilion railings.
-        g.box(-6, -0.2, -98, 6, 0.35, -88.6, STONE)
-        b = self.m("CANAL", M_BUILDING)
-        for xx in (-6, 5.7):
-            b.box(xx, 0.35, -98, xx + 0.3, 1.3, -88.6, VERMILION)
-            for k in range(5):
-                zz = -97.8 + k * 2.2
-                b.box(xx - 0.05, 0.35, zz, xx + 0.35, 1.45, zz + 0.3, VERMILION)
-        # Two moored boats.
-        for (bx, bz, col) in [(-62, -95.5, "#E9DFCC"), (40, -91.5, "#9DB7C9")]:
-            b.box(bx, -1.15, bz, bx + 7, -0.5, bz + 2.2, col, skip=())
-            b.box(bx + 2.5, -0.5, bz + 0.4, bx + 5, 0.6, bz + 1.8, "#F1EEE8")
-        self.sakura_row()
-
-    def sakura_row(self):
-        x = -96.0
-        while x < 97:
-            if not -10 < x < 10:
-                self.tree("CANAL", x, -84.5, sakura=True)
-            x += 8.0
-        x = -92.0
-        while x < 97:
-            if not -12 < x < 12:
-                self.lamp("CANAL", x, -81.2, "+z")
-            x += 16.0
-        for x in (-70, -30, 30, 70):
-            self.bench("CANAL", x, -86.6)
+        # The corner in front of the shrine: centre lines and a zebra across each street.
+        x = FRONT_X0 + 2.0
+        while x < 96:
+            r.quad_on("+y", x, x + 2.5, 103.4, 103.6, y, MARKING)
+            x += 5.0
+        z = NORTH + 2.0
+        while z < 96:
+            if not -10 < z < 10:
+                r.quad_on("+y", 103.4, 103.6, z, z + 2.5, y, MARKING)
+            z += 5.0
+        for i in range(4):
+            zz = 100.6 + i * 1.6
+            r.quad_on("+y", 95.0, 97.8, zz, zz + 0.8, y, MARKING)
+            xx = 100.6 + i * 1.6
+            r.quad_on("+y", xx, xx + 0.8, 95.0, 97.8, y, MARKING)
 
     # ------------------------------------------------------------ props
 
+    @element
     def tree(self, group, x, z, sakura=False, scale=1.0):
+        """A tree seen from a few storeys up: a tapered trunk and a crown of a few lobes.
+        Street trees ~9 m tall with a 6–7 m crown; sakura ~7 m with a wide, flat crown."""
+        rnd = self.rnd
+        s = scale * rnd.uniform(0.9, 1.1)
         b = self.m(group, M_BUILDING)
-        trunk_h = (2.2 if sakura else 2.6) * scale
-        b.box(x - 0.18, GROUND_Y, z - 0.18, x + 0.18, GROUND_Y + trunk_h, z + 0.18, TRUNK, ao=True)
+        trunk_h = (2.5 if sakura else 3.2) * s
+        r0 = 0.3 * s
+        b.prism(octagon(x, z, r0), GROUND_Y, GROUND_Y + trunk_h * 0.55, TRUNK, top=False, ao=True)
+        b.prism(octagon(x, z, r0 * 0.7), GROUND_Y + trunk_h * 0.55, GROUND_Y + trunk_h + 0.8 * s, TRUNK, top=False)
         f = self.m(group, M_SAKURA if sakura else M_FOLIAGE)
-        rx = (2.7 if sakura else 2.1) * scale * self.rnd.uniform(0.9, 1.1)
-        ry = (1.6 if sakura else 1.9) * scale * self.rnd.uniform(0.9, 1.1)
+        rx, ry = (3.6 * s, 2.2 * s) if sakura else (2.9 * s, 3.0 * s)
+        cy = GROUND_Y + trunk_h + ry * 0.75
         # Trees get frost by colour in M4, not snow geometry.
-        f.blob(x, GROUND_Y + trunk_h + ry * 0.75, z, rx, ry, rx, self.rnd)
+        f.blob(x, cy, z, rx, ry, rx, rnd)
+        # Smaller lobes around the main crown break the "ball on a stick" silhouette.
+        a0 = rnd.uniform(0, 2 * math.pi)
+        for k in range(3):
+            a = a0 + k * 2 * math.pi / 3 + rnd.uniform(-0.4, 0.4)
+            d = rx * rnd.uniform(0.55, 0.75)
+            lr = rx * rnd.uniform(0.5, 0.62)
+            ly = cy + ry * rnd.uniform(-0.35, 0.25)
+            f.blob(x + d * math.cos(a), ly, z + d * math.sin(a), lr, lr * (0.8 if sakura else 0.95), lr, rnd)
 
+    @element
     def lamp(self, group, x, z, toward):
         b = self.m(group, M_BUILDING)
         b.box(x - 0.09, GROUND_Y, z - 0.09, x + 0.09, GROUND_Y + 5.6, z + 0.09, METAL)
@@ -585,6 +624,7 @@ class Quarter:
         hx, hz = x + dx * 1.2, z + dz * 1.2
         self.m(group, M_LAMP).box(hx - 0.3, GROUND_Y + 5.25, hz - 0.3, hx + 0.3, GROUND_Y + 5.5, hz + 0.3, WHITE, skip=())
 
+    @element
     def bench(self, group, x, z):
         b = self.m(group, M_BUILDING)
         b.box(x - 1, GROUND_Y + 0.4, z - 0.25, x + 1, GROUND_Y + 0.5, z + 0.25, "#8A5A3C")
@@ -624,6 +664,7 @@ class Quarter:
             b.box(x, GROUND_Y + 0.55, z + 0.3, x + 0.05, GROUND_Y + 0.65, z + 1.45, col)
             b.box(x - 0.05, GROUND_Y + 0.65, z + 0.4, x + 0.1, GROUND_Y + 0.95, z + 0.65, col)
 
+    @element
     def utility_poles(self, group, points, along_x):
         """Concrete poles with a cross arm and two wires between neighbours."""
         b = self.m(group, M_BUILDING)
@@ -664,6 +705,7 @@ class Quarter:
 
     # ------------------------------------------------------------ buildings
 
+    @element
     def building(self, group, x0, z0, x1, z1, floors, street, style="mid", office=False, shop=False,
                  lanterns=False, side_windows=True):
         """A block building. street: face toward the street ('+x','-x','+z','-z')."""
@@ -868,8 +910,13 @@ class Quarter:
 
     # ------------------------------------------------------------ districts
 
+    def district(self, name):
+        """Each district draws from its own random stream: removing one never changes the others."""
+        self.rnd = random.Random("%d-%s" % (self.seed, name))
+
     def north_west(self):
-        # Tall offices and a hotel along the canal, mid-rise toward the avenue.
+        # Tall offices and a hotel at the back (the left skyline of the view), mid-rise toward the avenue.
+        self.district("NW")
         self.row_x("NW_BACK", -99, -10, -80, 15, "-z", (8, 13), office=True)
         self.row_x("NW_BACK", -99, -60, -62, 14, "-z", (6, 10), office=True)
         self.row_x("NW_BACK", -54, -10, -62, 14, "-z", (5, 9), office=True)
@@ -882,6 +929,7 @@ class Quarter:
 
     def north_east(self):
         # Shops on the avenue, a paved plaza with an observation tower behind them.
+        self.district("NE")
         self.row_x("NE_FRONT", 10, 99, -10.5, 13, "+z", (3, 6), shop=True)
         self.row_z("NE_BACK", -80, -26, 8.5, 13, "-x", (3, 6), shop=True)
         self.row_x("NE_BACK", 26, 99, -80, 11, "-z", (4, 7))
@@ -906,6 +954,7 @@ class Quarter:
             for (x, z, r) in [(36, -55, 3.5), (78, -38, 4.0), (50, -32, 2.6), (64, -60, 3.0), (30, -40, 2.2)]:
                 self.snow_patch(sg, x, z, r)
 
+    @element
     def tower(self, group, cx, cz):
         """Stylised observation tower (generic, not a real landmark)."""
         b = self.m(group, M_BUILDING)
@@ -941,64 +990,134 @@ class Quarter:
             s.box(cx - 7.4, GROUND_Y + 29.0, cz - 7.4, cx + 7.4, GROUND_Y + 29.15, cz + 7.4, WHITE, skip=("-y",))
             s.box(cx - 4.8, GROUND_Y + 51.0, cz - 4.8, cx + 4.8, GROUND_Y + 51.15, cz + 4.8, WHITE, skip=("-y",))
 
-    def south(self, side):
-        """South blocks: mid-rise on the avenue, a shopping street (shotengai), low houses at the front."""
-        sgn = -1 if side == "W" else 1
-        g_front, g_mid, g_back = "S%s_AVENUE" % side, "S%s_ARCADE" % side, "S%s_HOUSES" % side
-        xa, xb = (-99, -10) if side == "W" else (10, 99)
-        # East side keeps its front corner for the shrine.
-        ha, hb = (xa, xb) if side == "W" else (10, 68)
+    def south_east(self):
+        """South-east blocks, between the avenue and the shrine: mid-rise on the avenue, a shopping
+        street (shotengai) with lanterns, a lane of low houses. The south-west quarter is not built:
+        from the camera it was hidden behind these blocks or under the card panel."""
+        self.district("SE")
+        g_front, g_mid, g_back = "SE_AVENUE", "SE_ARCADE", "SE_HOUSES"
+        xa, xb = 10, 99
+        ha, hb = 10, 68  # the corner lot is the shrine's
         self.row_x(g_front, xa, xb, 10.5, 15, "-z", (3, 8), shop=True)
         self.row_x(g_mid, xa, xb, 45.5, 12, "+z", (2, 3), shop=True, lanterns=True)
         self.row_x(g_mid, xa, xb, 52.5, 10, "-z", (2, 3), shop=True, lanterns=True)
         self.row_x(g_back, ha, hb, 68, 10, "-z", (2, 2), style="house", empty=0.15)
-        self.row_x(g_back, ha, hb, 99, 12, "+z", (2, 2), style="house", empty=0.2)
+        self.row_x(g_back, ha, hb, 97.2, 10, "+z", (2, 2), style="house", empty=0.2)
         # Shotengai paving, a residential lane, and an entrance gate sign on the cross street.
         g = self.m(g_mid, M_GROUND)
         g.quad_on("+y", xa, xb, 46, 52, GROUND_Y + 0.012, "#B8A88F")
         g.quad_on("+y", xa, xb, 63.5, 67.5, GROUND_Y + 0.012, "#A9A398")
-        gx = -8.4 if side == "W" else 8.0
+        gx = 8.0
         b = self.m(g_mid, M_BUILDING)
         b.box(gx, GROUND_Y, 45.6, gx + 0.4, GROUND_Y + 5.6, 46.0, METAL)
         b.box(gx, GROUND_Y, 52.0, gx + 0.4, GROUND_Y + 5.6, 52.4, METAL)
-        s = self.m(g_mid, M_SIGN_AMBER if side == "W" else M_SIGN_PINK)
+        s = self.m(g_mid, M_SIGN_PINK)
         s.box(gx - 0.1, GROUND_Y + 4.6, 45.6, gx + 0.5, GROUND_Y + 5.9, 52.4, WHITE)
-        face, plane = ("+x", gx + 0.52) if side == "W" else ("-x", gx - 0.12)
-        self.glyphs(b, face, 46.0, 52.0, GROUND_Y + 4.6, GROUND_Y + 5.9, plane, vertical=False)
+        self.glyphs(b, "-x", 46.0, 52.0, GROUND_Y + 4.6, GROUND_Y + 5.9, gx - 0.12, vertical=False)
         for x in range(xa + 6, xb - 3, 20):
             self.tree(g_front, x, 8.6)
             self.lamp(g_front, x + 10, 7.6, "-z")
-        self.utility_poles(g_back, [(sgn * 7.4, z) for z in (14, 38, 62, 86)], along_x=False)
+        self.utility_poles(g_back, [(7.4, z) for z in (14, 38, 62, 86)], along_x=False)
         self.utility_poles(g_back, [(x, 65.5) for x in range(ha + 4, hb, 22)], along_x=True)
+        # Poles along the street in front of the shrine: wires against the sky at the bottom right.
+        self.utility_poles("SE_FRONT", [(110.6, z) for z in (64, 84, 104)], along_x=False)
         if self.with_snow:
-            sg = self.sground(side)
+            sg = self.sground("E")
             for _ in range(10):
                 x = self.rnd.uniform(xa + 4, xb - 4)
                 z = self.rnd.choice([self.rnd.uniform(64.5, 66.5), self.rnd.uniform(8, 9.5),
                                      self.rnd.uniform(47.5, 50.5)])
                 self.snow_patch(sg, x, z, self.rnd.uniform(1.0, 2.0))
             for _ in range(4):
-                self.snow_patch(sg, sgn * 4.0, self.rnd.uniform(20, 95), 0.9, y=0.0)
+                self.snow_patch(sg, 4.0, self.rnd.uniform(20, 95), 0.9, y=0.0)
 
+    def east_row(self):
+        """Across the street east of the block: narrow shops and flats that close the right edge
+        of wide car screens (behind them the tile ends)."""
+        self.district("EAST")
+        self.row_z("EAST_ROW", -80, -10, 110.4, 6.6, "-x", (3, 6), shop=True)
+        self.row_z("EAST_ROW", 10, 58, 110.4, 6.6, "-x", (3, 5), shop=True)
+        for z in (-60, -30, 25, 45):
+            self.tree("EAST_ROW", 108.6, z)
+
+    @element
     def shrine(self):
-        """Small shrine with a vermilion torii in the front corner, among sakura."""
-        g = "SE_HOUSES"
+        """The shrine precinct in the front corner: the first thing the camera sees.
+        A vermilion torii facing the street, a stone approach, a hall with a deep copper roof
+        on a stone base, stone lanterns, a low vermilion fence, a big old tree and sakura."""
+        self.district("SHRINE")
+        g = "SHRINE"
         b = self.m(g, M_BUILDING)
-        # Clear lot: gravel court.
-        self.m(g, M_GROUND).quad_on("+y", 70, 92, 72, 92, GROUND_Y + 0.012, "#D9D2C3")
-        tx, tz = 81, 90.5
-        for dx in (-2.2, 1.9):
-            b.box(tx + dx, GROUND_Y, tz, tx + dx + 0.35, GROUND_Y + 4.2, tz + 0.35, VERMILION, ao=True)
-        b.box(tx - 3.0, GROUND_Y + 3.3, tz - 0.05, tx + 3.0, GROUND_Y + 3.6, tz + 0.4, VERMILION)
-        b.box(tx - 3.4, GROUND_Y + 4.2, tz - 0.15, tx + 3.4, GROUND_Y + 4.6, tz + 0.5, "#2A2D31")
-        b.box(76.5, GROUND_Y, 75, 85.5, GROUND_Y + 3.0, 81, "#C9B79C", ao=True)
-        self.m(g, M_ROOF).gable(76.5, 75, 85.5, 81, GROUND_Y + 3.0, 2.6, "#5E7D6A", overhang=0.9)
+        gr = self.m(g, M_GROUND)
+        x0, z0, x1, z1 = 69.0, 69.0, 97.5, 97.5
+        cx = 84.0
+        # Gravel court and the stone approach (sandō) from the torii to the hall.
+        gr.quad_on("+y", x0, x1, z0, z1, GROUND_Y + 0.012, "#D9D2C3")
+        gr.box(cx - 1.5, GROUND_Y, 85.5, cx + 1.5, GROUND_Y + 0.06, z1, "#B9B3A6", skip=("-y", "-x", "+x", "-z", "+z"))
+        for k in range(8):
+            z = 86.4 + k * 1.45
+            gr.quad_on("+y", cx - 1.45, cx + 1.45, z, z + 0.06, GROUND_Y + 0.07, "#9E978A")
+        # Torii: two pillars, the lower tie beam (nuki) and the black-capped top beam (kasagi).
+        tz = 94.0
+        for dx in (-2.45, 2.45):
+            b.prism(octagon(cx + dx, tz, 0.3), GROUND_Y, GROUND_Y + 5.6, VERMILION, top=False, ao=True)
+            b.box(cx + dx - 0.36, GROUND_Y, tz - 0.36, cx + dx + 0.36, GROUND_Y + 0.5, tz + 0.36, "#2A2D31")
+        b.box(cx - 3.3, GROUND_Y + 4.3, tz - 0.2, cx + 3.3, GROUND_Y + 4.7, tz + 0.2, VERMILION)
+        b.box(cx - 0.18, GROUND_Y + 4.7, tz - 0.16, cx + 0.18, GROUND_Y + 5.5, tz + 0.16, VERMILION)
+        b.box(cx - 3.9, GROUND_Y + 5.5, tz - 0.3, cx + 3.9, GROUND_Y + 5.85, tz + 0.3, VERMILION)
+        b.box(cx - 4.3, GROUND_Y + 5.85, tz - 0.38, cx + 4.3, GROUND_Y + 6.2, tz + 0.38, "#2A2D31", skip=())
+        # Hall (haiden) on a stone base, vermilion posts along the front veranda.
+        hx0, hx1, hz0, hz1 = 78.5, 89.5, 75.5, 82.5
+        b.box(hx0 - 0.8, GROUND_Y, hz0 - 0.8, hx1 + 0.8, GROUND_Y + 0.6, hz1 + 1.6, STONE, ao=True)
+        yb = GROUND_Y + 0.6
+        b.box(hx0, yb, hz0, hx1, yb + 3.2, hz1, "#E9DFCC", ao=True)
+        b.quad_on("+z", cx - 2.0, cx + 2.0, yb + 0.1, yb + 2.5, hz1 + 0.02, "#4A3A2E")
+        for k in range(5):
+            px = hx0 + 0.2 + k * (hx1 - hx0 - 0.4) / 4
+            b.prism(octagon(px, hz1 + 1.0, 0.17), yb, yb + 3.2, VERMILION, top=False)
+        b.box(hx0, yb + 2.95, hz1, hx1, yb + 3.2, hz1 + 1.2, VERMILION)
+        self.m(g, M_ROOF).gable(hx0, hz0, hx1, hz1 + 1.2, yb + 3.2, 3.0, "#4E6B5E", overhang=1.25)
+        b.box(hx0 - 1.1, yb + 6.15, (hz0 + hz1 + 1.2) / 2 - 0.22, hx1 + 1.1, yb + 6.45,
+              (hz0 + hz1 + 1.2) / 2 + 0.22, "#2F3B36")  # ridge
         if self.with_snow:
-            self.sroof(g).gable(76.5, 75, 85.5, 81, GROUND_Y + 3.0, 2.6, WHITE, overhang=0.8, lift=0.15, ends=False)
-        self.m(g, M_LAMP).prism(octagon(78.3, 82.6, 0.3), GROUND_Y + 1.6, GROUND_Y + 2.2, "#F1EEE8")
-        self.m(g, M_LAMP).prism(octagon(83.7, 82.6, 0.3), GROUND_Y + 1.6, GROUND_Y + 2.2, "#F1EEE8")
-        for (x, z) in [(72.5, 86), (89.5, 86), (73, 76), (89, 76)]:
-            self.tree(g, x, z, sakura=True, scale=0.85)
+            self.sroof(g).gable(hx0, hz0, hx1, hz1 + 1.2, yb + 3.2, 3.0, WHITE, overhang=1.15, lift=0.15, ends=False)
+        # Stone lanterns (tōrō) along the approach; their fire boxes glow at night.
+        for (lx, lz) in [(cx - 3.2, 88.0), (cx + 3.2, 88.0), (cx - 3.2, 92.0), (cx + 3.2, 92.0)]:
+            b.box(lx - 0.45, GROUND_Y, lz - 0.45, lx + 0.45, GROUND_Y + 0.35, lz + 0.45, STONE, ao=True)
+            b.prism(octagon(lx, lz, 0.16), GROUND_Y + 0.35, GROUND_Y + 1.25, STONE, top=False)
+            b.box(lx - 0.45, GROUND_Y + 1.25, lz - 0.45, lx + 0.45, GROUND_Y + 1.38, lz + 0.45, STONE)
+            self.m(g, M_LAMP).box(lx - 0.3, GROUND_Y + 1.38, lz - 0.3, lx + 0.3, GROUND_Y + 1.85, lz + 0.3, "#F1EEE8", skip=())
+            b.box(lx - 0.55, GROUND_Y + 1.85, lz - 0.55, lx + 0.55, GROUND_Y + 2.05, lz + 0.55, STONE)
+            b.box(lx - 0.18, GROUND_Y + 2.05, lz - 0.18, lx + 0.18, GROUND_Y + 2.3, lz + 0.18, STONE)
+        # Low vermilion fence (tamagaki) around the court, open at the torii.
+        for (a0, a1, fixed, along_x) in [(x0, x1, z0, True), (z0, z1, x0, False), (z0, z1, x1 - 0.3, False),
+                                         (x0, cx - 4.6, z1 - 0.3, True), (cx + 4.6, x1, z1 - 0.3, True)]:
+            self.fence(b, a0, a1, fixed, along_x)
+        # A small pond with a stone rim (the scene's M_Water: ripples in the rain).
+        pc = (75.2, 91.6)
+        b.prism(octagon(pc[0], pc[1], 3.6), GROUND_Y, GROUND_Y + 0.3, STONE, ao=True)
+        self.m(g, M_WATER).prism(octagon(pc[0], pc[1], 3.25), GROUND_Y + 0.3, GROUND_Y + 0.32, WHITE)
+        for (rx, rz, rr) in [(72.4, 89.3, 0.6), (78.3, 93.9, 0.5), (73.0, 94.6, 0.45)]:
+            b.prism(octagon(rx, rz, rr, phase=0.3), GROUND_Y + 0.25, GROUND_Y + 0.6, "#8E8A82")
+        # A big old tree behind the hall, sakura in the court.
+        self.tree(g, 72.8, 73.6, scale=1.5)
+        for (x, z, s) in [(71.8, 85.4, 1.1), (94.6, 76.0, 1.2), (94.6, 90.0, 1.1)]:
+            self.tree(g, x, z, sakura=True, scale=s)
+
+    def fence(self, mesh, a0, a1, fixed, along_x, h=1.1):
+        """Posts every ~2 m and two rails; along X at z = fixed, or along Z at x = fixed."""
+        n = max(1, int(round((a1 - a0) / 2.0)))
+        for k in range(n + 1):
+            a = a0 + k * (a1 - a0) / n
+            if along_x:
+                mesh.box(a - 0.1, GROUND_Y, fixed, a + 0.1, GROUND_Y + h, fixed + 0.2, VERMILION)
+            else:
+                mesh.box(fixed, GROUND_Y, a - 0.1, fixed + 0.2, GROUND_Y + h, a + 0.1, VERMILION)
+        for y in (h * 0.45, h - 0.12):
+            if along_x:
+                mesh.box(a0, GROUND_Y + y, fixed + 0.04, a1, GROUND_Y + y + 0.12, fixed + 0.16, VERMILION)
+            else:
+                mesh.box(fixed + 0.04, GROUND_Y + y, a0, fixed + 0.16, GROUND_Y + y + 0.12, a1, VERMILION)
 
     def snow_patch(self, mesh, x, z, r, y=GROUND_Y + 0.02):
         """Irregular flat snow patch (octagon with jittered radius)."""
@@ -1015,46 +1134,67 @@ class Quarter:
         Buildings stand on the same lots and simply hide the sheet under them."""
         y = GROUND_Y + 0.035
         inset = 0.35  # keep the kerb line visible
-        for group, (x0, z0, x1, z1) in [("NW", (-100, -88, -5, -7)), ("NE", (5, -88, 100, -7)),
-                                        ("W", (-100, 7, -5, 100)), ("E", (5, 7, 100, 100))]:
+        for group, (x0, z0, x1, z1) in [("NW", (-100, NORTH, -5, -7)), ("NE", (5, NORTH, 100, -7)),
+                                        ("E", (5, 7, 100, 100)), ("FRONT", (FRONT_X0, 107, EAST, SOUTH)),
+                                        ("FRONT", (107, 7, EAST, 107)), ("NE", (107, NORTH, EAST, -7))]:
             self.sground(group).quad_on("+y", x0 + inset, x1 - inset, z0 + inset, z1 - inset, y, WHITE)
-        # Far bank and the embankment parapet along the canal.
-        c = self.sground("CANAL")
-        c.quad_on("+y", -100, 100, -99.9, -98.6, GROUND_Y + 0.62, WHITE)
-        c.quad_on("+y", -100, -6.2, -88.55, -88.05, GROUND_Y + 0.73, WHITE)
-        c.quad_on("+y", 6.2, 100, -88.55, -88.05, GROUND_Y + 0.73, WHITE)
-        # Banks of ploughed snow along the kerbs (avenue along X, cross street along Z).
+        # Banks of ploughed snow along the kerbs (avenue along X, cross street along Z, the streets
+        # in front of the shrine).
         yb = 0.045
-        for (a, b) in [(-100, -5.2), (5.2, 100)]:
-            self.sground("NW" if a < 0 else "NE").quad_on("+y", a, b, -7.0, -5.5, yb, WHITE)
-            self.sground("W" if a < 0 else "E").quad_on("+y", a, b, 5.5, 7.0, yb, WHITE)
-        for (z0, z1, north) in [(-88, -7.2, True), (7.2, 100, False)]:
-            self.sground("NW" if north else "W").quad_on("+y", -5.0, -3.9, z0, z1, yb, WHITE)
-            self.sground("NE" if north else "E").quad_on("+y", 3.9, 5.0, z0, z1, yb, WHITE)
+        self.sground("NW").quad_on("+y", -100, -5.2, -7.0, -5.5, yb, WHITE)
+        self.sground("NE").quad_on("+y", 5.2, 100, -7.0, -5.5, yb, WHITE)
+        self.sground("E").quad_on("+y", 5.2, 100, 5.5, 7.0, yb, WHITE)
+        self.sground("NW").quad_on("+y", -5.0, -3.9, NORTH, -7.2, yb, WHITE)
+        self.sground("NE").quad_on("+y", 3.9, 5.0, NORTH, -7.2, yb, WHITE)
+        self.sground("E").quad_on("+y", 3.9, 5.0, 7.2, 100, yb, WHITE)
+        f = self.sground("FRONT")
+        f.quad_on("+y", FRONT_X0, 99.0, 100.2, 101.2, yb, WHITE)
+        f.quad_on("+y", 100.2, 101.2, 7.2, 99.0, yb, WHITE)
+        f.quad_on("+y", FRONT_X0, 106.0, 105.8, 106.8, yb, WHITE)
+        f.quad_on("+y", 105.8, 106.8, 7.2, 105.6, yb, WHITE)
 
     def build(self):
         self.plinth()
         self.north_west()
         self.north_east()
-        self.south("W")
-        self.south("E")
+        self.south_east()
+        self.east_row()
         self.shrine()
         if self.with_snow:
+            self.district("SNOW")
             self.snow_cover()
-            sg = self.sground("CANAL")
-            for x in (-80, -50, -20, 25, 55, 85):
-                self.snow_patch(sg, x + self.rnd.uniform(-3, 3), -83.5, self.rnd.uniform(1.6, 2.6))
             sg = self.sground("NW")
             for x in (-90, -70, -45, -25):
                 self.snow_patch(sg, x, -8.6, self.rnd.uniform(1.0, 1.6))
+            sg = self.sground("FRONT")
+            for (x, z) in [(70, 110.5), (88, 111.5), (110.5, 76), (111.5, 92), (66, 98.6), (98.6, 70)]:
+                self.snow_patch(sg, x, z, self.rnd.uniform(0.8, 1.5))
         meshes = list(self.meshes.values()) + list(self.snow_roof.values()) + list(self.snow_ground.values())
-        empties = [EmptyNode("FX_PRECIP_VOLUME", (0.0, 32.0, -6.0), (100.0, 32.0, 94.0),
-                             {"role": "precipitation volume (M5): unit cube scaled to half extents"})]
-        return QUARTER_MATERIALS, meshes, empties
+        return QUARTER_MATERIALS, meshes, [precip_volume()]
 
 
 def _region(group):
-    return "N" if group.startswith(("NW", "NE", "CANAL")) else group[:2]
+    return "N" if group.startswith(("NW", "NE")) else group[:2]
+
+
+# The camera of city.json (osaka): eye over the corner in front of the shrine, looking north-west.
+VIEW_EYE = (104.0, 124.0)
+VIEW_HEADING = -24.0  # degrees: 0 = north (-Z), 90 = east (+X)
+
+
+def precip_volume():
+    """FX_PRECIP_VOLUME (M5): a box turned to face the camera, from ~10 m to ~130 m in front of it
+    and 32 m high — rain and snow only where they are seen, dense enough near the camera."""
+    h = math.radians(VIEW_HEADING)
+    fwd = (math.sin(h), -math.cos(h))
+    near, far, half_width, top = 10.0, 130.0, 50.0, 32.0
+    mid = (near + far) / 2
+    centre = (VIEW_EYE[0] + fwd[0] * mid, top / 2, VIEW_EYE[1] + fwd[1] * mid)
+    # Turn the box about Y so its local Z runs along the view.
+    a = math.atan2(-fwd[0], -fwd[1])
+    rotation = (0.0, math.sin(a / 2), 0.0, math.cos(a / 2))
+    return EmptyNode("FX_PRECIP_VOLUME", centre, (half_width, top / 2, (far - near) / 2),
+                     {"role": "precipitation volume (M5): unit cube scaled to half extents"}, rotation)
 
 
 def _darker(color, k=0.85):
@@ -1063,7 +1203,22 @@ def _darker(color, k=0.85):
 
 
 def build_quarter(args):
-    return Quarter(seed=7, snow="--no-snow" not in args).build()
+    q = Quarter(seed=7, snow="--no-snow" not in args, split="--split" in args)
+    result = q.build()
+    if q.split:
+        # Sidecar for the visibility pass: element id -> kind, district, footprint.
+        info = {}
+        for (group, _mat), mesh in q.meshes.items():
+            if group not in q.elements or not mesh.positions:
+                continue
+            e = info.setdefault(group, dict(q.elements[group], box=[1e9, 1e9, 1e9, -1e9, -1e9, -1e9]))
+            for p in mesh.positions:
+                for i in range(3):
+                    e["box"][i] = min(e["box"][i], p[i])
+                    e["box"][i + 3] = max(e["box"][i + 3], p[i])
+        with open(args[args.index("--split") + 1], "w") as f:
+            json.dump(info, f, indent=0)
+    return result
 
 
 SCENES = {"cube": build_cube, "quarter": build_quarter}

@@ -1,5 +1,7 @@
 package app.machi.render
 
+import java.util.Locale
+import kotlin.math.atan
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.sin
@@ -21,7 +23,7 @@ data class Vec3(val x: Double, val y: Double, val z: Double) {
     }
 }
 
-/** Axis-aligned bounds of the scene (from FilamentAsset.boundingBox). */
+/** Axis-aligned bounds of the scene (from the meshes of the loaded asset). */
 data class SceneBounds(val center: Vec3, val halfExtent: Vec3) {
     val corners: List<Vec3>
         get() = buildList {
@@ -39,147 +41,166 @@ data class PixelRect(val left: Int, val top: Int, val right: Int, val bottom: In
     fun isEmpty() = width <= 0 || height <= 0
 }
 
-/** Camera parameters from city.json. Angles in degrees. */
+/**
+ * Where the camera stands and what it frames (city.json `camera`). Scene coordinates: x east,
+ * y up, z south, metres; the origin is the centre of the block at ground level.
+ *
+ * The camera stands at ([x], [heightM], [z]) — a window two or three storeys up — and looks
+ * along the heading [yawDeg], tilted [pitchDeg] below the horizon. The "composition" is what
+ * a camera with the vertical angle [fovDeg] would see: it always fits into the stable area
+ * (the part of the screen the card panel leaves free), at least [minAspect] times as wide as
+ * it is high. The rest of the surface shows more of the same view around it.
+ */
 data class CameraSetup(
-    val fovDeg: Double = 22.0,
-    val pitchDeg: Double = 38.0,
-    val yawDeg: Double = 45.0,
-    val distanceM: Double = 420.0,
-    /** Free space around the block, as a fraction of the stable area on each side. */
-    val margin: Double = 0.08,
-)
+    val x: Double = 0.0,
+    val z: Double = 0.0,
+    /** Eye height above the ground, m. */
+    val heightM: Double = 9.0,
+    /** Heading: 0 = north (−Z), 90 = east (+X), like the sun's azimuth in the presets. */
+    val yawDeg: Double = 0.0,
+    /** Tilt below the horizon; positive looks down. */
+    val pitchDeg: Double = 2.0,
+    /** Vertical angle of the composition. */
+    val fovDeg: Double = 40.0,
+    /** The composition is at least this many times wider than high (a narrow stable area widens the view). */
+    val minAspect: Double = 1.0,
+    /**
+     * Depth of field of static frames: the distance to the sharp plane, m. 0 = no depth of field
+     * (the "miniature" blur suits a view from high above, not a window a few storeys up).
+     */
+    val focusM: Double = 0.0,
+) {
+    val eye: Vec3 get() = Vec3(x, heightM, z)
+
+    /** Unit view direction. */
+    val forward: Vec3
+        get() {
+            val yaw = Math.toRadians(yawDeg)
+            val pitch = Math.toRadians(pitchDeg)
+            return Vec3(sin(yaw) * cos(pitch), -sin(pitch), -cos(yaw) * cos(pitch))
+        }
+
+    /** Ranges the debug camera keeps to: no camera under the ground, upside down or in a fisheye. */
+    fun clamped(): CameraSetup = copy(
+        heightM = heightM.coerceIn(MIN_HEIGHT, MAX_HEIGHT),
+        yawDeg = ((yawDeg + 180.0).mod(360.0)) - 180.0,
+        pitchDeg = pitchDeg.coerceIn(MIN_PITCH, MAX_PITCH),
+        fovDeg = fovDeg.coerceIn(MIN_FOV, MAX_FOV),
+        minAspect = minAspect.coerceIn(0.5, 3.0),
+    )
+
+    /** The `camera` object for city.json, as the debug preview copies it to the clipboard. */
+    fun toCityJson(): String = String.format(
+        Locale.US,
+        """"camera": { "position": [%s, %s], "heightM": %s, "yawDeg": %s, "pitchDeg": %s, "fovDeg": %s, "minAspect": %s, "focusM": %s }""",
+        num(x), num(z), num(heightM), num(yawDeg), num(pitchDeg), num(fovDeg), num(minAspect), num(focusM),
+    )
+
+    companion object {
+        const val MIN_HEIGHT = 1.5
+        const val MAX_HEIGHT = 120.0
+        const val MIN_PITCH = -30.0
+        const val MAX_PITCH = 80.0
+        const val MIN_FOV = 10.0
+        const val MAX_FOV = 90.0
+
+        /** One decimal, no trailing ".0" — what a person would type into city.json. */
+        private fun num(v: Double): String {
+            val r = Math.round(v * 10.0) / 10.0
+            return if (r == Math.rint(r)) r.toLong().toString() else String.format(Locale.US, "%.1f", r)
+        }
+    }
+}
 
 /** Everything needed to configure a Filament camera. Shift is in NDC units (−1..1 spans the viewport). */
 data class CameraSolution(
     val eye: Vec3,
     val target: Vec3,
     val up: Vec3,
+    /** Vertical angle of the whole surface (the composition's angle grows with the area around it). */
     val fovDeg: Double,
     val aspect: Double,
     val near: Double,
     val far: Double,
     val shiftNdcX: Double,
     val shiftNdcY: Double,
-) {
-    val distance: Double get() = (eye - target).length()
-}
+    /** Where the composition's subject is, m: the sharp plane, and where the fog begins to build up. */
+    val focusDistance: Double,
+    /** The city asks for depth of field ([CameraSetup.focusM] > 0). */
+    val depthOfField: Boolean = false,
+)
 
 /**
- * Places the camera so the whole block fits into the stable area — the part of the
- * surface not covered by the card panel — and is centred in it.
+ * Frames the view of the city's camera into the stable area — the part of the surface not
+ * covered by the card panel.
  *
- * Steps: orbit the camera around the scene centre (yaw/pitch, narrow vertical FOV for a
- * "toy isometric" look), find the smallest distance at which the projected bounding box fits
- * into the stable area minus the margin, then shift the projection so the projected box is
- * centred in the stable area (Filament `Camera.setShift`).
+ * The camera never moves: it stays where city.json puts it. Only the lens adapts to the
+ * screen. The composition (vertical angle `fovDeg`, at least `minAspect` wide) is scaled to the
+ * largest size that fits the stable area — so neither the top of the tower nor the foreground
+ * leave it — and the projection is shifted (Filament `Camera.setShift`) so the composition's
+ * centre lands in the centre of the stable area. The rest of the surface, under the panel
+ * included, shows the same view around it: the vertical angle of the whole surface follows from
+ * the scale.
  */
 object CameraRig {
 
+    /** Nothing in the scene comes closer to the eye than this, m. */
+    const val NEAR = 1.0
+
+    /** Without bounds (the scene is still loading), m. */
+    const val DEFAULT_FAR = 1000.0
+
+    /** Subject distance when city.json gives no focus: about where a street-level view has its subject, m. */
+    const val DEFAULT_FOCUS = 40.0
+
     fun solve(
         setup: CameraSetup,
-        bounds: SceneBounds?,
         viewportWidth: Int,
         viewportHeight: Int,
         stableArea: PixelRect?,
-        /**
-         * Points whose projection must fit (e.g. corners of every mesh's box). Tighter than the
-         * corners of [bounds], which overshoot for a tall building on a wide plinth.
-         */
-        fitPoints: List<Vec3>? = null,
+        bounds: SceneBounds? = null,
     ): CameraSolution {
         val w = max(1, viewportWidth).toDouble()
         val h = max(1, viewportHeight).toDouble()
-        val aspect = w / h
-        val target = bounds?.center ?: Vec3(0.0, 0.0, 0.0)
-        val dir = directionToEye(setup)
-        val forward = dir * -1.0
+        val stable = clampStable(stableArea, viewportWidth, viewportHeight)
+
+        // The composition in tangent space: half-height tanY, half-width at least tanY * minAspect.
+        val tanY = tan(Math.toRadians(setup.fovDeg.coerceIn(CameraSetup.MIN_FOV, CameraSetup.MAX_FOV)) / 2.0)
+        val tanX = tanY * setup.minAspect.coerceAtLeast(0.1)
+        // Tangent per pixel: the larger of what the height and the width of the stable area need.
+        val perPixel = max(2.0 * tanY / stable.height, 2.0 * tanX / stable.width)
+        val fov = Math.toDegrees(2.0 * atan(perPixel * h / 2.0))
+
+        val eye = setup.eye
+        val forward = setup.forward
         val right = (forward cross Vec3.UP).normalized()
         val up = (right cross forward).normalized()
+        val far = bounds?.let { b -> b.corners.maxOf { (it - eye).length() } * 1.05 + 10.0 } ?: DEFAULT_FAR
 
-        val stable = clampStable(stableArea, viewportWidth, viewportHeight)
-        // Half sizes of the stable area in NDC (the full viewport is 2 units across).
-        val keep = (1.0 - 2.0 * setup.margin).coerceIn(0.1, 1.0)
-        val allowedHalfX = stable.width / w * keep
-        val allowedHalfY = stable.height / h * keep
-        val stableCenterX = (stable.left + stable.right) / w - 1.0
-        val stableCenterY = 1.0 - (stable.top + stable.bottom) / h
-
-        val tanY = tan(Math.toRadians(setup.fovDeg) / 2.0)
-        val tanX = tanY * aspect
-
-        if (bounds == null) {
-            val eye = target + dir * setup.distanceM
-            return CameraSolution(
-                eye, target, up, setup.fovDeg, aspect,
-                near = 1.0, far = setup.distanceM * 2.0,
-                shiftNdcX = stableCenterX, shiftNdcY = stableCenterY,
-            )
-        }
-
-        // Corners in camera space: x right, y up, z towards the eye.
-        val local = (fitPoints?.takeIf { it.isNotEmpty() } ?: bounds.corners).map { c ->
-            val rel = c - target
-            Vec3(rel dot right, rel dot up, rel dot dir)
-        }
-        val maxZ = local.maxOf { it.z }
-
-        fun extents(d: Double): DoubleArray {
-            var minX = Double.MAX_VALUE; var maxX = -Double.MAX_VALUE
-            var minY = Double.MAX_VALUE; var maxY = -Double.MAX_VALUE
-            for (p in local) {
-                val depth = d - p.z
-                val px = p.x / (depth * tanX)
-                val py = p.y / (depth * tanY)
-                if (px < minX) minX = px
-                if (px > maxX) maxX = px
-                if (py < minY) minY = py
-                if (py > maxY) maxY = py
-            }
-            return doubleArrayOf(minX, maxX, minY, maxY)
-        }
-
-        fun fits(d: Double): Boolean {
-            val e = extents(d)
-            return (e[1] - e[0]) <= 2.0 * allowedHalfX && (e[3] - e[2]) <= 2.0 * allowedHalfY
-        }
-
-        // Projected size shrinks monotonically with distance: binary search the closest fit.
-        var lo = maxZ + 0.01 + bounds.radius * 0.01
-        var hi = max(lo * 2.0, bounds.radius * 4.0)
-        var guard = 0
-        while (!fits(hi) && guard++ < 60) hi *= 2.0
-        repeat(60) {
-            val mid = (lo + hi) / 2.0
-            if (fits(mid)) hi = mid else lo = mid
-        }
-        val distance = hi
-        val e = extents(distance)
-        val projCenterX = (e[0] + e[1]) / 2.0
-        val projCenterY = (e[2] + e[3]) / 2.0
-
-        val eye = target + dir * distance
-        val radius = bounds.radius
         return CameraSolution(
             eye = eye,
-            target = target,
+            target = eye + forward * 100.0,
             up = up,
-            fovDeg = setup.fovDeg,
-            aspect = aspect,
-            near = max(0.5, distance - radius * 1.5),
-            far = distance + radius * 1.5 + 10.0,
-            shiftNdcX = stableCenterX - projCenterX,
-            shiftNdcY = stableCenterY - projCenterY,
+            fovDeg = fov,
+            aspect = w / h,
+            near = NEAR,
+            far = max(far, NEAR * 10.0),
+            // The optical axis goes through the centre of the stable area.
+            shiftNdcX = (stable.left + stable.right) / w - 1.0,
+            shiftNdcY = 1.0 - (stable.top + stable.bottom) / h,
+            focusDistance = if (setup.focusM > 0.0) setup.focusM else DEFAULT_FOCUS,
+            depthOfField = setup.focusM > 0.0,
         )
     }
 
-    /** Projects a world point to NDC using the same model as Filament (perspective + shift). */
-    fun projectToNdc(p: Vec3, s: CameraSolution): Pair<Double, Double> {
-        val dir = (s.eye - s.target).normalized()
-        val forward = dir * -1.0
-        val right = (forward cross Vec3.UP).normalized()
+    /** Projects a world point to NDC using the same model as Filament (perspective + shift); null behind the eye. */
+    fun projectToNdc(p: Vec3, s: CameraSolution): Pair<Double, Double>? {
+        val forward = (s.target - s.eye).normalized()
+        val right = (forward cross s.up).normalized()
         val up = (right cross forward).normalized()
         val rel = p - s.eye
-        val depth = -(rel dot dir)
+        val depth = rel dot forward
+        if (depth <= 0.0) return null
         val tanY = tan(Math.toRadians(s.fovDeg) / 2.0)
         val tanX = tanY * s.aspect
         return Pair(
@@ -191,13 +212,6 @@ object CameraRig {
     /** NDC → pixel coordinates with a top-left origin. */
     fun ndcToPixel(ndc: Pair<Double, Double>, viewportWidth: Int, viewportHeight: Int): Pair<Double, Double> =
         Pair((ndc.first + 1.0) / 2.0 * viewportWidth, (1.0 - ndc.second) / 2.0 * viewportHeight)
-
-    /** Unit vector from the target towards the eye. Yaw rotates around +Y starting from +Z. */
-    fun directionToEye(setup: CameraSetup): Vec3 {
-        val yaw = Math.toRadians(setup.yawDeg)
-        val pitch = Math.toRadians(setup.pitchDeg)
-        return Vec3(sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch))
-    }
 
     private fun clampStable(area: PixelRect?, w: Int, h: Int): PixelRect {
         val full = PixelRect(0, 0, max(1, w), max(1, h))

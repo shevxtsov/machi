@@ -16,6 +16,7 @@ import app.machi.data.weather.WeatherCache
 import app.machi.data.weather.WeatherHistoryRepository
 import app.machi.data.weather.WeatherRepository
 import app.machi.data.weatherDataStore
+import app.machi.debug.DebugCamera
 import app.machi.debug.DebugLab
 import app.machi.render.LiveRegistry
 import app.machi.render.ThermalLog
@@ -96,6 +97,9 @@ class AppGraph(context: Context) {
 
     /** Debug overrides with their own weather history and "run all states" (idle in release). */
     val debugLab = DebugLab(scope, debug.overrides, weather.state, city)
+
+    /** The debug camera of the phone preview, shared with Android Auto (in memory, debug builds only). */
+    val debugCamera = DebugCamera(enabled = BuildConfig.DEBUG)
 
     /**
      * Static frames for [city]: weather and its history, time of day, debug overrides and the

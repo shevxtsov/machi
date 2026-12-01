@@ -39,8 +39,8 @@ vertex {
         float amp = materialParams.sway * materialParams.swayMeters;
         if (amp > 0.0) {
             vec3 p = (getUserWorldFromWorldMatrix() * material.worldPosition).xyz;
-            // Crowns start ~2 m above the ground; the tops of tall trees move the most.
-            float h = clamp((p.y - 1.5) / 6.0, 0.0, 1.0);
+            // Crowns start ~3 m above the ground (trunks are 2.5–3.5 m); the tops move the most.
+            float h = clamp((p.y - 2.8) / 8.0, 0.0, 1.0);
             float t = materialParams.time / WRAP;
             float phase = dot(p.xz, vec2(0.045, 0.031));
             float gust = sin(TAU * (t * 137.0 + phase));

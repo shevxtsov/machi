@@ -95,7 +95,7 @@ class CityRegistry(
             scenePath = "$ROOT/$folder/${m.scene.file}",
             coordinates = Coordinates(m.scene.lat, m.scene.lon),
             attribution = m.scene.attribution,
-            camera = CameraSetup(m.camera.fovDeg, m.camera.pitchDeg, m.camera.yawDeg, m.camera.distanceM, m.camera.margin),
+            camera = m.camera.toSetup(),
             presets = presets,
             sceneConfig = m.sceneConfig(),
             licensesPath = if (LICENSES in files) "$ROOT/$folder/$LICENSES" else null,
@@ -130,6 +130,20 @@ internal fun CityManifest.sceneConfig() = SceneConfig(
     foliage = FoliagePalette.fromHex(foliage),
     fog = FogConfig(fog.haze, fog.fog, fog.hazeMaxOpacity, fog.fogMaxOpacity),
 )
+
+internal fun CameraSpec.toSetup(): CameraSetup {
+    require(position.size == 2) { "camera.position must be [x, z]" }
+    return CameraSetup(
+        x = position[0],
+        z = position[1],
+        heightM = heightM,
+        yawDeg = yawDeg,
+        pitchDeg = pitchDeg,
+        fovDeg = fovDeg,
+        minAspect = minAspect,
+        focusM = focusM,
+    )
+}
 
 internal fun PresetSpec.toPreset() = ScenePreset(
     sunAzimuthDeg = sunAzimuth,
